@@ -411,7 +411,7 @@ function enterApp() {
 async function syncVersionDisplay() {
   try {
     const status = await api('GET', '/api/status');
-    const verStr = `v${status?.panel?.version || '1.2.4'}`;
+    const verStr = `v${status?.panel?.version || '0.1.0'}`;
     ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.textContent = verStr;
@@ -457,6 +457,7 @@ function navigateTo(page) {
 
   if (window.innerWidth <= 768) {
     document.getElementById('sidebar').classList.remove('open');
+    document.getElementById('sidebar-overlay')?.classList.remove('active');
   }
 }
 
@@ -486,7 +487,7 @@ async function loadConfig() {
     state.config = await api('GET', '/api/config');
     // Bug A (v1.3.2): update all three version displays, not just the topbar.
     {
-      const verStr = `v${state.config.version || '1.2.4'}`;
+      const verStr = `v${state.config.version || '0.1.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -552,7 +553,7 @@ async function loadDashboard() {
 
     // Bug A (v1.3.2): keep all three version displays in sync from the dashboard.
     {
-      const verStr = `v${status.panel.version || '1.2.4'}`;
+      const verStr = `v${status.panel.version || '0.1.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -1181,8 +1182,8 @@ async function generateQR(text) {
       await QRCode.toCanvas(canvas, text, {
         width: 200, margin: 2,
         color: {
-          dark:  currentTheme === 'dark' ? '#e4e4e7' : '#18181b',
-          light: currentTheme === 'dark' ? '#1a1a1d' : '#f5f5f7',
+          dark:  currentTheme === 'dark' ? '#d9d9d9' : '#18181b',
+          light: currentTheme === 'dark' ? '#1a1b1e' : '#f5f5f5',
         }
       });
       container.classList.remove('hidden');
@@ -1368,7 +1369,7 @@ async function loadSettings() {
 
     // Bug A (v1.3.2): keep all three version displays in sync.
     {
-      const verStr = `v${cfg.version || '1.2.4'}`;
+      const verStr = `v${cfg.version || '0.1.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -2463,6 +2464,7 @@ async function svcAction(service, action) {
 // ══════════════════════════════════════════════════════════════
 
 function connectWebSocket() {
+  if (!state.authenticated) return;
   if (state.wsReconnectTimer) clearTimeout(state.wsReconnectTimer);
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   // BUG-140: carry webBasePath so Caddy's handle_path matches and strips it.
@@ -2499,11 +2501,11 @@ function connectWebSocket() {
     ws.onclose = () => {
       document.getElementById('ws-dot').className = 'status-dot error';
       state.ws = null;
-      state.wsReconnectTimer = setTimeout(connectWebSocket, 5000);
+      if (state.authenticated) state.wsReconnectTimer = setTimeout(connectWebSocket, 5000);
     };
     ws.onerror = () => ws.close();
   } catch {
-    state.wsReconnectTimer = setTimeout(connectWebSocket, 5000);
+    if (state.authenticated) state.wsReconnectTimer = setTimeout(connectWebSocket, 5000);
   }
 }
 
