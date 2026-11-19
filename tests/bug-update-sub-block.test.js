@@ -1,78 +1,74 @@
-// ─────────────────────────────────────────────────────────────────────────────
-// v1.11.2 — update.sh must emit the subscription sub-domain block.
-//
-// Bug (subscriber report): update.sh's rebuild_caddyfile_direct() rebuilt the
-// Caddyfile via caddyTemplate.render({...}) but FORGOT to pass `subBaseUrl`. So
-// on a server with subBaseUrl configured in config.json, an update / --repair
-// produced a Caddyfile WITHOUT the sub-domain block (handle /sub/* + handle
-// /api/federation/*). The sub host then had no TLS cert and /sub returned a
-// "TLS internal error" until the panel rebuilt at runtime. index.js's
-// buildCaddyfile() passed subBaseUrl correctly — only update.sh was missing it,
-// in BOTH the tpl.render() path and the inline fallback.
-//
-// This test (1) statically asserts update.sh now passes subBaseUrl in the
-// tpl.render() call AND builds a subBlock in the inline fallback, and (2)
-// functionally proves the shared template emits the sub host only when
-// subBaseUrl is present (guards against a future omission).
-// ─────────────────────────────────────────────────────────────────────────────
 'use strict';
-const fs   = require('fs');
-const path = require('path');
 
-let pass = 0, fail = 0;
-const ok = (c, m) => { if (c) { pass++; console.log('  \u2713 ' + m); } else { fail++; console.log('  \u2717 ' + m); } };
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { test } = require('node:test');
+const vm = require('node:vm');
+const caddyTemplate = require('../panel/server/caddyTemplate');
 
-const ROOT      = path.join(__dirname, '..');
-const updateSrc = fs.readFileSync(path.join(ROOT, 'update.sh'), 'utf8');
-const tpl       = require(path.join(ROOT, 'panel', 'server', 'caddyTemplate.js'));
+const updateSource = fs.readFileSync(path.join(__dirname, '../update.sh'), 'utf8');
+const renderer = updateSource.match(/^rebuild_caddyfile_direct\(\) \{\n[\s\S]*?<<'(\w+)'\n([\s\S]*?)^\1$/m);
+assert.ok(renderer, 'update.sh contains the Caddy rebuild script');
 
-// Isolate the embedded node rebuild script (between the first quoted heredoc
-// `cat > "$rebuild_js" <<'NODE_EOF'` and its closing NODE_EOF) so assertions are
-// scoped to the rebuild logic, not unrelated heredocs later in the file.
-const hStart = updateSrc.indexOf("cat > \"$rebuild_js\" <<'NODE_EOF'");
-ok(hStart >= 0, "rebuild_caddyfile_direct heredoc found in update.sh");
-const hEnd = updateSrc.indexOf('\nNODE_EOF', hStart);
-const rebuild = updateSrc.slice(hStart, hEnd > 0 ? hEnd : undefined);
+function rebuildCaddyfile(t, config) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpn-panel-caddy-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const env = {
+    RB_DB_PATH: path.join(dir, 'db.sqlite'),
+    RB_PANEL_CONFIG: path.join(dir, 'config.json'),
+    RB_CADDY_STAGE: path.join(dir, 'Caddyfile'),
+    RB_CADDY_CFGDIR: dir,
+    RB_TEMPLATE_JS: 'caddyTemplate.js',
+    RB_PROFILE_JS: 'ispExit.js',
+    RB_FAKE_SITE: path.join(dir, 'fake-site')
+  };
+  fs.writeFileSync(env.RB_PANEL_CONFIG, JSON.stringify({
+    domain: 'vpn.example.test',
+    adminEmail: 'ops@example.test',
+    panelPort: 3100,
+    ...config
+  }));
 
-console.log('\n[1] update.sh passes subBaseUrl in the tpl.render() path');
-ok(/tpl\.render\(\{[\s\S]*subBaseUrl:\s*cfg\.subBaseUrl\s*\|\|\s*''[\s\S]*\},\s*naiveUsers\)/.test(rebuild),
-   'tpl.render({...}) includes subBaseUrl: cfg.subBaseUrl || \'\'');
+  class EmptyDatabase {
+    prepare() { return { all: () => [] }; }
+    close() {}
+  }
+  const render = t.mock.fn(caddyTemplate.render);
+  const modules = new Map([
+    ['fs', fs],
+    ['better-sqlite3', EmptyDatabase],
+    [env.RB_TEMPLATE_JS, { render }],
+    [env.RB_PROFILE_JS, { readProfile: () => ({ enabled: false }) }]
+  ]);
+  vm.runInNewContext(renderer[2], {
+    process: { env },
+    require(id) {
+      assert.ok(modules.has(id), 'unexpected module in Caddy renderer: ' + id);
+      return modules.get(id);
+    }
+  }, { filename: 'update.sh (Caddy renderer)' });
 
-console.log('\n[2] update.sh inline fallback builds a sub-block');
-ok(/let\s+subBlock\s*=\s*''/.test(rebuild),
-   'inline fallback declares a subBlock');
-ok(/cfg\.subBaseUrl/.test(rebuild.slice(rebuild.indexOf('let subBlock'))),
-   'inline fallback reads cfg.subBaseUrl');
-ok(/handle \/api\/federation\/\*/.test(rebuild),
-   'inline fallback sub-block exposes /api/federation/*');
-ok(/handle \/sub\/\*/.test(rebuild),
-   'inline fallback sub-block exposes /sub/*');
-ok(/\]\.join\('\\n'\)\s*\+\s*panelBlock\s*\+\s*subBlock/.test(rebuild),
-   'inline fallback appends subBlock to the rendered content');
+  assert.equal(render.mock.callCount(), 1, 'updater calls the shared Caddy template');
+  assert.equal(render.mock.calls[0].arguments[0].subBaseUrl, config.subBaseUrl || '');
+  return fs.readFileSync(env.RB_CADDY_STAGE, 'utf8');
+}
 
-console.log('\n[3] functional: shared template emits sub host iff subBaseUrl set');
-const base = {
-  adminEmail: 'a@b.com', domain: 'main.example.com', naivePort: 443,
-  fakeSiteDir: '/var/www/fake', fakeSiteUrl: '', probeSecret: '', probeMode: 'bare',
-  logFile: '/var/log/caddy-naive/access.log', upstream: '',
-  exposePanel: false, panelDomain: '', panelBasicAuthUser: '', panelBasicAuthHash: '',
-  webBasePath: '', panelStubPage: '/x', panelPort: 3000,
-};
-const users = [{ username: 'u1', password: 'p1' }];
+test('updater routes subscriptions and federation on the configured subscription domain', t => {
+  const caddyfile = rebuildCaddyfile(t, { subBaseUrl: 'https://sub.example.test' });
+  const site = caddyfile.match(/^sub\.example\.test \{\n([\s\S]*?)^\}/m);
 
-const withSub = tpl.render({ ...base, subBaseUrl: 'sub.example.com' }, users);
-ok(withSub.includes('sub.example.com {'),
-   'render() WITH subBaseUrl emits the sub host block');
-ok(withSub.includes('handle /api/federation/*') && withSub.includes('handle /sub/*'),
-   'render() WITH subBaseUrl exposes /sub/* and /api/federation/*');
+  assert.ok(site, 'dedicated subscription site exists');
+  assert.match(site[1], /^\s*handle \/sub\/\* \{\s*reverse_proxy 127\.0\.0\.1:3100$/m);
+  assert.match(site[1], /^\s*handle \/api\/federation\/\* \{\s*reverse_proxy 127\.0\.0\.1:3100$/m);
+  assert.match(caddyfile, /^\s*forward_proxy \{/m);
+});
 
-const noSub = tpl.render({ ...base, subBaseUrl: '' }, users);
-ok(!noSub.includes('sub.example.com {'),
-   'render() WITHOUT subBaseUrl emits NO sub host (single-server unaffected)');
+test('updater keeps Naive and omits the subscription site without a subscription domain', t => {
+  const caddyfile = rebuildCaddyfile(t, {});
 
-// The main forward_proxy block must still be present either way (no regression).
-ok(withSub.includes('forward_proxy') && noSub.includes('forward_proxy'),
-   'main forward_proxy block always present (Naive unaffected)');
-
-console.log(`\n${fail === 0 ? '\u2705' : '\u274c'} bug-update-sub-block: ${pass} passed, ${fail} failed`);
-process.exit(fail === 0 ? 0 : 1);
+  assert.doesNotMatch(caddyfile, /^sub\.example\.test \{/m);
+  assert.doesNotMatch(caddyfile, /^\s*handle (?:\/sub|\/api\/federation)\/\*/m);
+  assert.match(caddyfile, /^\s*forward_proxy \{/m);
+});
