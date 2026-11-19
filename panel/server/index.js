@@ -124,7 +124,7 @@ try {
     // BUG-162: boot-persistence is OFF by default. Only set true when the
     //   operator explicitly confirms autostart (protects against reboot lock-out).
     warpPersist: false,
-    language: 'ru', version: '1.6.0'
+    language: 'ru', version: '1.0.0'
   };
 }
 
@@ -149,7 +149,7 @@ if (cfg.stack.hy2   === undefined) cfg.stack.hy2   = false;
 //   3. config.json's `version` field (synced by update.sh as a belt-and-braces)
 //   4. hard fallback constant
 // Returns a clean semver-ish string. Cheap (tiny file reads); fine per-request.
-const VERSION_FALLBACK = '1.6.0';
+const VERSION_FALLBACK = '1.0.0';
 function readPanelVersion() {
   // 1) /etc/rixxx-panel/version  → "panel_version=1.4.4"
   try {

@@ -414,7 +414,7 @@ function enterApp() {
 async function syncVersionDisplay() {
   try {
     const status = await api('GET', '/api/status');
-    const verStr = `v${status?.panel?.version || '0.1.0'}`;
+    const verStr = `v${status?.panel?.version || '1.0.0'}`;
     ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.textContent = verStr;
@@ -490,7 +490,7 @@ async function loadConfig() {
     state.config = await api('GET', '/api/config');
     // Bug A (v1.3.2): update all three version displays, not just the topbar.
     {
-      const verStr = `v${state.config.version || '0.1.0'}`;
+      const verStr = `v${state.config.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -556,7 +556,7 @@ async function loadDashboard() {
 
     // Bug A (v1.3.2): keep all three version displays in sync from the dashboard.
     {
-      const verStr = `v${status.panel.version || '0.1.0'}`;
+      const verStr = `v${status.panel.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -1373,7 +1373,7 @@ async function loadSettings() {
 
     // Bug A (v1.3.2): keep all three version displays in sync.
     {
-      const verStr = `v${cfg.version || '0.1.0'}`;
+      const verStr = `v${cfg.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
