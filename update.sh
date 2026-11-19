@@ -42,7 +42,7 @@ on_error() {
   local exit_code=$?
   local line_no=${1:-?}
   log_error "update.sh aborted at line ${line_no} (exit ${exit_code})."
-  log_error "Re-run with: sudo bash update.sh --force -y   (or check the message above)"
+  log_error "Re-run with: sudo bash /opt/panel-naive-mieru/update.sh --force -y   (or check the message above)"
   exit "$exit_code"
 }
 trap 'on_error $LINENO' ERR
@@ -55,27 +55,8 @@ BACKUP_DIR="/etc/rixxx-panel/backups"
 DB_PATH="/var/lib/rixxx-panel/db.sqlite"
 MITA_STATE_FILE="/var/lib/rixxx-panel/mita-state.json"
 
-REPO_URL="https://github.com/cwash797-cmd/Panel-Naive-Mieru-by-RIXXX"
-# Bug 99: raw base for fetching single files (VERSION, update.sh) without git.
-REPO_RAW="https://raw.githubusercontent.com/cwash797-cmd/Panel-Naive-Mieru-by-RIXXX/main"
-
-# Bug 99: single source of truth for the target version. Priority:
-#   1) the VERSION file shipped next to this script (set by install/update);
-#   2) the VERSION file in $PANEL_DIR (deployed copy on prod);
-#   3) the remote VERSION on main (so a curl-piped update knows the target even
-#      when this very script is older than main);
-#   4) a hardcoded fallback.
-# We resolve (1)/(2) synchronously here; (3) is folded in lazily by
-# resolve_target_version() right before the update gate so we don't make a
-# network call on every invocation (e.g. --help/--status).
-_local_version_file() {
-  local d; d="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd || echo '')"
-  if   [[ -n "$d" && -f "$d/VERSION" ]]; then head -n1 "$d/VERSION"          | tr -d '[:space:]'
-  elif [[ -f "$PANEL_DIR/VERSION" ]];    then head -n1 "$PANEL_DIR/VERSION"  | tr -d '[:space:]'
-  else echo ""; fi
-}
-TARGET_VERSION="$(_local_version_file)"
-[[ -z "$TARGET_VERSION" ]] && TARGET_VERSION="1.3.3"   # fallback if VERSION missing
+REPO_URL="https://github.com/F1rebarrel/VPN-Panel"
+REPO_BRANCH="main"
 
 # v1.2.3: Caddy-forwardproxy-naive paths (replaces standalone naive binary)
 CADDY_BIN="/usr/local/bin/caddy-naive"
@@ -133,10 +114,13 @@ parse_args() {
 
 print_help() {
   cat <<EOF
-${BOLD}Panel Naive + Mieru — update.sh  v${TARGET_VERSION}${NC}
+${BOLD}VPN-Panel — update.sh${NC}
 
 USAGE:
-  bash update.sh [options]
+  sudo bash /opt/panel-naive-mieru/update.sh [options]
+
+The panel source and VERSION come from one snapshot of $REPO_URL ($REPO_BRANCH).
+If cloning fails, the updater uses the archive of $REPO_BRANCH from the same repository.
 
 OPTIONS:
   (no flag)              Update all components to latest versions
@@ -158,13 +142,13 @@ OPTIONS:
   --help                 Show this help
 
 EXAMPLES:
-  bash update.sh                   # Interactive update
-  bash update.sh --dry-run         # Preview changes
-  bash update.sh --force -y        # Force update, non-interactive
-  bash update.sh --status          # Health check
-  bash update.sh --repair          # Fix broken installation
-  bash update.sh --expose panel.example.com
-  bash update.sh --ssh-only        # Revert to SSH-only
+  sudo bash /opt/panel-naive-mieru/update.sh                   # Interactive update
+  sudo bash /opt/panel-naive-mieru/update.sh --dry-run         # Preview changes
+  sudo bash /opt/panel-naive-mieru/update.sh --force -y        # Force update, non-interactive
+  sudo bash /opt/panel-naive-mieru/update.sh --status          # Health check
+  sudo bash /opt/panel-naive-mieru/update.sh --repair          # Fix broken installation
+  sudo bash /opt/panel-naive-mieru/update.sh --expose panel.example.com
+  sudo bash /opt/panel-naive-mieru/update.sh --ssh-only        # Revert to SSH-only
 EOF
 }
 
@@ -574,26 +558,6 @@ detect_arch() {
 # ── Version comparison ────────────────────────────────────────────────────────
 version_gt() {
   [[ "$(printf '%s\n' "$1" "$2" | sort -V | tail -1)" == "$1" && "$1" != "$2" ]]
-}
-
-# Bug 99: fetch the VERSION published on main (best-effort, 8s timeout). Used so
-# a curl-piped or older local update.sh still learns the real target version.
-fetch_remote_version() {
-  local v
-  v=$(curl -fsSL --max-time 8 "$REPO_RAW/VERSION" 2>/dev/null | head -n1 | tr -d '[:space:]')
-  [[ -n "$v" ]] && echo "$v" || echo ""
-}
-
-# Bug 99: resolve the effective TARGET_VERSION = max(local VERSION, remote
-# VERSION). This guarantees the update gate triggers whenever main is ahead of
-# the installed version, regardless of which copy of update.sh is running.
-resolve_target_version() {
-  local remote; remote=$(fetch_remote_version)
-  if [[ -n "$remote" ]]; then
-    if version_gt "$remote" "$TARGET_VERSION"; then
-      TARGET_VERSION="$remote"
-    fi
-  fi
 }
 
 get_current_version() {
@@ -1521,56 +1485,57 @@ update_mieru() {
   log_info "Mieru updated to $remote_tag ✓"
 }
 
-# ── Update panel ──────────────────────────────────────────────────────────────
-# Bug 76: this step previously could be skipped or die silently:
-#   - under `set -e`, a failing `npm install` aborted the whole script with no
-#     clear message and left a partial copy;
-#   - the version bump happened even on a partial run, so the next `-y` run saw
-#     "already up-to-date" and never re-copied the panel files.
-# Now: clone (or fall back to the local checkout), copy ALL panel files, run
-# npm install non-fatally, restart PM2, and verify a known sentinel landed.
-update_panel() {
-  log_step "Updating web panel"
-  $DRY_RUN && { log_dry "Would pull latest panel from $REPO_URL"; return; }
+# ── Panel source ──────────────────────────────────────────────────────────────
+prepare_update_source() {
+  PANEL_SOURCE_TMP="$(mktemp -d)"
+  trap 'rm -rf -- "$PANEL_SOURCE_TMP"' EXIT
 
-  local tmp; tmp=$(mktemp -d)
-  local src=""
-  if git clone --depth 1 "${REPO_URL}.git" "$tmp" 2>/dev/null && [[ -d "$tmp/panel" ]]; then
-    src="$tmp/panel"
-    log_info "Fetched latest panel from $REPO_URL (git)"
-  elif curl -fsSL --max-time 60 "${REPO_URL}/archive/refs/heads/main.tar.gz" -o "$tmp/main.tar.gz" 2>/dev/null \
-       && tar -xzf "$tmp/main.tar.gz" -C "$tmp" 2>/dev/null \
-       && [[ -n "$(find "$tmp" -maxdepth 2 -type d -name panel 2>/dev/null | head -1)" ]]; then
-    # Bug 99: tarball fallback — works even if git clone is unavailable/rate-limited.
-    src="$(find "$tmp" -maxdepth 2 -type d -name panel 2>/dev/null | head -1)"
-    log_info "Fetched latest panel from $REPO_URL (tarball)"
-  elif [[ -d "$(pwd)/panel" ]]; then
-    # Fallback: use the local checkout the operator already `git pull`-ed.
-    src="$(pwd)/panel"
-    log_warn "git/tarball fetch failed — using local checkout at $src"
+  PANEL_SOURCE="$PANEL_SOURCE_TMP/checkout"
+  if git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "${REPO_URL}.git" "$PANEL_SOURCE"; then
+    log_info "Fetched $REPO_URL ($REPO_BRANCH @ $(git -C "$PANEL_SOURCE" rev-parse HEAD))"
   else
-    log_warn "No panel source available (fetch failed, no local ./panel) — skipping"
-    rm -rf "$tmp"; return
+    PANEL_SOURCE="$PANEL_SOURCE_TMP/archive"
+    mkdir -p "$PANEL_SOURCE"
+    curl -fsSL --max-time 60 "${REPO_URL}/archive/refs/heads/${REPO_BRANCH}.tar.gz" -o "$PANEL_SOURCE_TMP/panel.tar.gz" \
+      && tar -xzf "$PANEL_SOURCE_TMP/panel.tar.gz" -C "$PANEL_SOURCE" --strip-components=1 \
+      || die "Failed to fetch $REPO_URL ($REPO_BRANCH) via git or archive"
+    log_info "Fetched $REPO_URL ($REPO_BRANCH archive)"
   fi
 
-  # repo_root is the dir that CONTAINS panel/ (holds VERSION + deploy scripts).
-  local repo_root; repo_root="$(dirname "$src")"
+  local file
+  for file in VERSION panel/package.json panel/server/index.js panel/server/caddyTemplate.js panel/public/index.html install.sh update.sh uninstall.sh; do
+    [[ -f "$PANEL_SOURCE/$file" ]] || die "Incomplete source snapshot of $REPO_URL ($REPO_BRANCH): missing $file"
+  done
+  # Copying legacy scripts would send the next update to a different repo.
+  for file in install.sh update.sh; do
+    grep -Fxq "REPO_URL=\"$REPO_URL\"" "$PANEL_SOURCE/$file" \
+      || die "$REPO_URL ($REPO_BRANCH) still ships $file for a different repository. Update stopped before making changes."
+  done
+
+  TARGET_VERSION="$(head -n 1 "$PANEL_SOURCE/VERSION" | tr -d '[:space:]')"
+  [[ "$TARGET_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$ ]] \
+    || die "Invalid VERSION in $REPO_URL ($REPO_BRANCH)"
+}
+
+# ── Update panel ──────────────────────────────────────────────────────────────
+update_panel() {
+  log_step "Updating web panel"
+  $DRY_RUN && { log_dry "Would install VPN-Panel v$TARGET_VERSION from $REPO_URL ($REPO_BRANCH)"; return; }
 
   pm2 stop panel-naive-mieru 2>/dev/null || true
 
   mkdir -p "$PANEL_DIR"
-  # Copy everything including dotfiles; cp -a preserves structure.
-  # NOTE: this only touches $PANEL_DIR (/opt/...). The user DB
-  # (/var/lib/rixxx-panel/db.sqlite) and config (/etc/rixxx-panel/config.json)
-  # live OUTSIDE $PANEL_DIR and are never overwritten here → users are safe.
-  cp -a "$src/." "$PANEL_DIR/"
-
-  # Bug 99: refresh the on-prod deploy scripts + VERSION so the NEXT update can
-  # run the latest update.sh straight from /opt/panel-naive-mieru.
-  for f in install.sh update.sh uninstall.sh VERSION CHANGELOG.md; do
-    [[ -f "$repo_root/$f" ]] && cp "$repo_root/$f" "$PANEL_DIR/$f" 2>/dev/null || true
+  # DB and config live outside PANEL_DIR. Deploy the exact snapshot whose
+  # VERSION passed the update gate.
+  cp -a "$PANEL_SOURCE/panel/." "$PANEL_DIR/"
+  local file
+  for file in install.sh update.sh uninstall.sh VERSION; do
+    cp "$PANEL_SOURCE/$file" "$PANEL_DIR/$file"
   done
-  chmod +x "$PANEL_DIR/update.sh" "$PANEL_DIR/install.sh" "$PANEL_DIR/uninstall.sh" 2>/dev/null || true
+  if [[ -f "$PANEL_SOURCE/CHANGELOG.md" ]]; then
+    cp "$PANEL_SOURCE/CHANGELOG.md" "$PANEL_DIR/CHANGELOG.md"
+  fi
+  chmod +x "$PANEL_DIR/update.sh" "$PANEL_DIR/install.sh" "$PANEL_DIR/uninstall.sh"
 
   # v1.8.0 (Hy2 Sub-stage C): make the shipped helper scripts executable so the
   # panel can run them. install_hysteria.sh is the Hy2 installer invoked by
@@ -1604,7 +1569,6 @@ update_panel() {
   else
     log_warn "Panel files copied but expected marker not found — check $PANEL_DIR"
   fi
-  rm -rf "$tmp"
 }
 
 # ── Smoke tests ───────────────────────────────────────────────────────────────
@@ -1696,12 +1660,12 @@ smoke_test() {
 # ── --status mode ─────────────────────────────────────────────────────────────
 do_status() {
   echo -e "\n${BOLD}══════════════════════════════════════════${NC}"
-  echo -e "${BOLD}   Panel Naive + Mieru v${TARGET_VERSION} — Status Report${NC}"
+  echo -e "${BOLD}   VPN-Panel — Status Report${NC}"
   echo -e "${BOLD}══════════════════════════════════════════${NC}\n"
 
   # Versions
   echo -e "${BOLD}Versions:${NC}"
-  echo "  Panel:          $(get_current_version) (target: $TARGET_VERSION)"
+  echo "  Panel:          $(get_current_version)"
   echo "  caddy-naive:    $("$CADDY_BIN" version 2>/dev/null | head -1 || echo 'not installed')"
   echo "  mita:           $(mita version 2>/dev/null | head -1 || echo 'not installed')"
   echo "  hysteria (Hy2): $([[ -x /usr/local/bin/hysteria ]] && /usr/local/bin/hysteria version 2>/dev/null | head -1 || echo 'not installed')"
@@ -2107,6 +2071,10 @@ FAKEHTML
   # so PM2 / the UI kept reporting a stale version (e.g. 1.2.6 while 1.4.x is
   # installed). Sync config.json to the installed VERSION *before* restarting the
   # panel so the freshly-started process reads the correct version.
+  TARGET_VERSION="$(get_current_version)"
+  if [[ -s "$PANEL_DIR/VERSION" ]]; then
+    TARGET_VERSION="$(head -n 1 "$PANEL_DIR/VERSION" | tr -d '[:space:]')"
+  fi
   sync_config_version
 
   pm2 restart panel-naive-mieru 2>/dev/null || true
@@ -2159,10 +2127,7 @@ maybe_prompt_external_access() {
 do_update() {
   detect_arch
 
-  # Bug 99: learn the real target from main (folds remote VERSION into
-  # TARGET_VERSION) so a release only needs a VERSION bump in main to trigger
-  # the update — no need to re-edit a hardcoded constant.
-  resolve_target_version
+  prepare_update_source
 
   log_step "Updating Panel Naive + Mieru to v${TARGET_VERSION}"
 
