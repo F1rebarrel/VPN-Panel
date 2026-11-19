@@ -37,6 +37,9 @@ const path           = require('path');
 const { execSync, execFileSync } = require('child_process');
 const si             = require('systeminformation');
 const crypto         = require('crypto');   // Bug 100: module-level require so generateSafePassword() has a real Node crypto (not Web-Crypto globalThis.crypto, which lacks randomInt)
+const ispExit        = require('./ispExit');
+const { applyMitaState } = require('./mitaLifecycle');
+const { createRuntime: createIspRuntime } = require('./ispRuntime');
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 const PANEL_CONFIG    = '/etc/rixxx-panel/config.json';
@@ -121,7 +124,7 @@ try {
     // BUG-162: boot-persistence is OFF by default. Only set true when the
     //   operator explicitly confirms autostart (protects against reboot lock-out).
     warpPersist: false,
-    language: 'ru', version: '1.6.0'
+    language: 'ru', version: '1.0.0'
   };
 }
 
@@ -146,7 +149,7 @@ if (cfg.stack.hy2   === undefined) cfg.stack.hy2   = false;
 //   3. config.json's `version` field (synced by update.sh as a belt-and-braces)
 //   4. hard fallback constant
 // Returns a clean semver-ish string. Cheap (tiny file reads); fine per-request.
-const VERSION_FALLBACK = '1.6.0';
+const VERSION_FALLBACK = '1.0.0';
 function readPanelVersion() {
   // 1) /etc/rixxx-panel/version  → "panel_version=1.4.4"
   try {
@@ -499,7 +502,7 @@ function normalizeUpstream(raw) {
   return s;
 }
 
-function buildCaddyfile(config, users) {
+function buildCaddyfile(config, users, isp = ispExit.readProfile('naive')) {
   // Filter to naive-protocol users only
   // Bug 44: skip users without a plaintext password — caddy-forwardproxy-naive
   //         hashes the password internally; we cannot feed it a bcrypt hash.
@@ -543,6 +546,7 @@ function buildCaddyfile(config, users) {
       probeMode,
       logFile:     LOG_CADDY,
       // Bug 92: normalize (strip "naive+" etc.) before it reaches the template.
+      ispNaiveToken: isp.enabled ? isp.localToken : '',
       upstream:    (config.cascadeEnabled && config.cascadeNaiveUpstream) ? normalizeUpstream(config.cascadeNaiveUpstream) : '',
       // v1.4.0: panel external-access subdomain block (TLS + basic_auth + webBasePath).
       exposePanel:        !!config.exposePanel,
@@ -865,17 +869,6 @@ function ufwMieruRule(action, start, end, proto, comment) {
 }
 
 // ── Mieru state JSON builder ──────────────────────────────────────────────────
-// Bug 51: use safe defaults for mieruPortStart/End in case config values absent
-// Bug 151 / Доработка 2: count the mieru-protocol users in the DB. mita FATALs
-// with "no user found" and enters a restart loop if it is started while this is
-// 0, so callers use it to keep mita idle on an empty base instead of crashing.
-function countMieruUsers() {
-  return getAllUsers().filter(u => {
-    try { return JSON.parse(u.protocols || '["naive","mieru"]').includes('mieru'); }
-    catch { return true; }
-  }).length;
-}
-
 // BUG-156: build a proto-correct mita `trafficPattern` object for a UI preset.
 // `seed` MUST be an int32 (not a boolean). We keep a STABLE per-install seed in
 // cfg.trafficPatternSeed so regenerating the config (key add/delete, toggling
@@ -975,15 +968,8 @@ function buildMitaStateFile() {
   // therefore intentionally do NOT inject `mieruCfg.egress` here.
   // Legacy Variant A native egress is only applied if an operator explicitly
   // sets cascadeMieruEgress.proxies AND no Variant B host is configured.
-  if (cfg.cascadeEnabled
-      && (!cfg.cascadeMieru || !cfg.cascadeMieru.host)
-      && cfg.cascadeMieruEgress && Array.isArray(cfg.cascadeMieruEgress.proxies)
-      && cfg.cascadeMieruEgress.proxies.length > 0) {
-    mieruCfg.egress = {
-      proxies: cfg.cascadeMieruEgress.proxies,
-      rules: cfg.cascadeMieruEgress.rules || [{ ipRanges: ['*'], domainNames: ['*'], action: 'DIRECT' }]
-    };
-  }
+  const egress = ispExit.configuredMitaEgress(cfg);
+  if (Object.keys(egress).length) mieruCfg.egress = egress;
 
   fs.mkdirSync(path.dirname(resolvedMitaFile), { recursive: true });
   const tmp = resolvedMitaFile + '.new';
@@ -996,23 +982,11 @@ function buildMitaStateFile() {
   return resolvedMitaFile;
 }
 
-// Bug 96: clear systemd "failed" state for mita before any (re)start.
-//   After the FIRST user is added, or after a manual `systemctl restart mita`
-//   that hit Restart=on-failure exhaustion, the unit can be stuck in
-//   `failed` / `auto-restart`. In that state `systemctl start/restart` is a
-//   no-op or refuses to act, leaving the proxy down with "no user found" /
-//   mita=failed. `reset-failed` clears the failure counter so the next
-//   start actually takes effect.
-function resetMitaFailed() {
-  try { execSync('systemctl reset-failed mita 2>/dev/null || true', { timeout: 5000 }); } catch {}
-}
-
 // BUG-156: validate mita-state.json BEFORE we apply it, so a malformed config
 // (e.g. the old `seed: true` int32 violation) never reaches mita and drops it
 // into IDLE with an empty server config. Two layers:
 //   1) structural JSON-vs-proto-type check (fast, no mita needed);
-//   2) `mita apply config` is the real validator at apply time — but we capture
-//      its stderr so the caller can surface "invalid value for int32" etc.
+//   2) Mita validates the full configuration before replacing its saved state.
 // Returns { ok, error }.
 function validateMitaState(file) {
   // Layer 1: structural type check of the fields mita is strict about.
@@ -1044,138 +1018,26 @@ function validateMitaState(file) {
   return { ok: true, error: '' };
 }
 
-// Bug 96: the mieru server persists its applied state to
-//   ~/.config/mita/server.conf.pb (root's HOME, since mita.service runs as
-//   root). A stale/corrupt server.conf.pb can make a freshly-(re)started mita
-//   come up in a broken "no user found" state even though mita-state.json is
-//   correct. `mita apply config` rebuilds it, so removing the stale copy
-//   before a cold start forces a clean rebuild. We only do this on a COLD
-//   start path (not on a live reload) to avoid disturbing a healthy server.
-function clearMitaPersistedState() {
-  for (const p of ['/root/.config/mita/server.conf.pb',
-                   process.env.HOME ? path.join(process.env.HOME, '.config/mita/server.conf.pb') : null]) {
-    if (!p) continue;
-    try { if (fs.existsSync(p)) fs.unlinkSync(p); } catch {}
-  }
-}
-
 function applyMitaConfig() {
   lastMitaError = '';
-  const file = buildMitaStateFile();
-  // BUG-156: structurally validate the config before doing anything with mita.
-  // A bad trafficPattern (e.g. seed as a boolean) used to be applied blindly,
-  // mita rejected it, the server config went empty and mita stayed IDLE with
-  // the Mieru port closed. We now refuse early and record the reason.
-  const v = validateMitaState(file);
-  if (!v.ok) {
-    lastMitaError = 'mita-state.json invalid (not applying): ' + v.error;
-    return false;
-  }
   try {
-    // Bug 96: always clear a lingering failed state first so subsequent
-    //   start/restart commands are honoured by systemd.
-    resetMitaFailed();
-
-    // Bug 151 / Доработка 2 (foolproofing): if there are NO mieru users yet,
-    // do NOT start mita. Starting it with an empty users[] makes it FATAL with
-    // "no user found" and spin in a restart loop. Apply the (userless) config so
-    // the file is in sync, then keep the service stopped+reset until the first
-    // key is created (creating a user calls applyAllConfigs() → here again).
-    if (countMieruUsers() === 0) {
-      try { execSync(`mita apply config ${file} 2>/dev/null`, { timeout: 15000 }); } catch {}
-      try { execSync('mita stop 2>/dev/null || true', { timeout: 10000 }); } catch {}
-      try { execSync('systemctl stop mita 2>/dev/null || true', { timeout: 10000 }); } catch {}
-      resetMitaFailed();
-      shredFile(file + '.last');
-      return true;   // idle is the correct, healthy state on an empty base
-    }
-
-    // BUG-156: capture apply stderr so a proto rejection surfaces instead of
-    // being silently swallowed by `2>/dev/null`.
-    try {
-      execSync(`mita apply config ${file}`, { timeout: 15000, stdio: ['ignore', 'ignore', 'pipe'] });
-    } catch (e) {
-      lastMitaError = 'mita apply config failed: ' +
-        (((e.stderr && e.stderr.toString()) || e.message || '').trim().split('\n').slice(-3).join(' '));
+    const file = buildMitaStateFile();
+    const validation = validateMitaState(file);
+    if (!validation.ok) {
+      lastMitaError = 'mita-state.json invalid (not applying): ' + validation.error;
       return false;
     }
-
-    // Bug 75: a fresh mita install sits in state IDLE (the installer does NOT
-    // start it while users[] is empty — Bug 4). `mita reload` only re-reads the
-    // config of an already-RUNNING server; it will NOT lift IDLE -> RUNNING, so
-    // the proxy never starts listening and mieru clients can't connect.
-    // Therefore: detect status and `mita start` when IDLE, otherwise `reload`.
-    let status = '';
-    try { status = execSync('mita status 2>/dev/null', { timeout: 10000 }).toString(); }
-    catch { status = ''; }
-
-    if (/RUNNING/i.test(status)) {
-      execSync('mita reload 2>/dev/null', { timeout: 15000 });
-    } else {
-      // IDLE / FAILED / unknown: start the service so it binds the configured
-      // ports. Bug 96: clear stale persisted state then re-apply so the cold
-      // start rebuilds server.conf.pb cleanly; reset-failed again right before
-      // the systemctl fallback so it is not blocked by an exhausted restart
-      // counter, and verify is-active afterwards.
-      clearMitaPersistedState();
-      try { execSync(`mita apply config ${file} 2>/dev/null`, { timeout: 15000 }); } catch {}
-      let started = false;
-      try { execSync('mita start 2>/dev/null', { timeout: 15000 }); started = true; }
-      catch { started = false; }
-      if (!started) {
-        resetMitaFailed();
-        try { execSync('systemctl restart mita 2>/dev/null || true', { timeout: 15000 }); } catch {}
-      }
-      // Verify; if still not active, force one clean restart via systemd.
-      let active = '';
-      try { active = execSync('systemctl is-active mita 2>/dev/null', { timeout: 5000 }).toString().trim(); }
-      catch { active = ''; }
-      if (active !== 'active') {
-        resetMitaFailed();
-        try { execSync('systemctl restart mita 2>/dev/null || true', { timeout: 15000 }); } catch {}
-      }
-    }
-
+    applyMitaState(file);
     shredFile(file + '.last');
-
-    // BUG-156: with mieru users present, mita must end up RUNNING (not IDLE) —
-    // an IDLE here means the config was rejected and the Mieru port stays shut.
-    // Give it a moment, then verify; record the reason if it didn't come up.
-    let finalStatus = '';
-    try { finalStatus = execSync('mita status 2>/dev/null', { timeout: 10000 }).toString(); }
-    catch { finalStatus = ''; }
-    if (/RUNNING/i.test(finalStatus)) {
-      lastMitaError = '';
-      return true;
-    }
-    // Not RUNNING despite users — surface a diagnostic but don't hard-fail the
-    // whole apply (the caller may still have applied Caddy etc.).
-    lastMitaError = 'mita is not RUNNING after apply (status: ' +
-      (finalStatus.trim().split('\n')[0] || 'unknown') + '). Check: journalctl -u mita -n 50';
     return true;
-  } catch (e) {
-    lastMitaError = 'applyMitaConfig error: ' + (e.message || String(e));
+  } catch (err) {
+    lastMitaError = err.message;
     return false;
   }
 }
 
 function restartMieru() {
-  try {
-    execSync('mita stop 2>/dev/null || true', { timeout: 10000 });
-    // Bug 96: clear failed state + stale persisted config so the cold restart
-    //   below comes up clean instead of getting stuck in "no user found".
-    resetMitaFailed();
-    clearMitaPersistedState();
-    const file = buildMitaStateFile();
-    execSync(`mita apply config ${file} 2>/dev/null`, { timeout: 10000 });
-    try { execSync('mita start 2>/dev/null', { timeout: 15000 }); }
-    catch {
-      resetMitaFailed();
-      execSync('systemctl restart mita 2>/dev/null || systemctl start mita 2>/dev/null || true', { timeout: 15000 });
-    }
-    shredFile(file + '.last');
-    return true;
-  } catch { return false; }
+  return applyMitaConfig();
 }
 
 // ── Mieru cascade (Variant B) — scripts/cascade_mieru.sh orchestrator ─────────
@@ -1642,7 +1504,7 @@ function naiveCascadeStatusText() {
 // the heavy service apply in the BACKGROUND and let the request return as soon
 // as the DB write is durable. The last result is cached so the UI can poll it.
 let _lastApplyResult = { caddyOk: true, mitaOk: true, hy2Ok: true,
-                         caddyError: '', hy2Error: '', servicesReloaded: true,
+                         caddyError: '', mitaError: '', hy2Error: '', servicesReloaded: true,
                          at: null, running: false };
 let _applyQueued = false;
 
@@ -1657,7 +1519,7 @@ function applyAllConfigsAsync() {
     let r;
     try { r = applyAllConfigs(); }
     catch (e) { r = { caddyOk: false, mitaOk: false, hy2Ok: false,
-                      caddyError: e.message, hy2Error: e.message, servicesReloaded: false }; }
+                      caddyError: e.message, mitaError: e.message, hy2Error: e.message, servicesReloaded: false }; }
     _lastApplyResult = { ...r, at: new Date().toISOString(), running: false };
   });
 }
@@ -1671,7 +1533,7 @@ function applyAllConfigsAsync() {
 // writeCaddyfileAtomic and the full restart+verify in applyCaddyConfig, a new
 // key now activates immediately. We also surface the real caddy error.
 function applyAllConfigs() {
-  let caddyOk = false, mitaOk = false, hy2Ok = true, caddyError = '', hy2Error = '';
+  let caddyOk = false, mitaOk = false, hy2Ok = true, caddyError = '', mitaError = '', hy2Error = '';
   try {
     const content = buildCaddyfile(cfg, getAllUsers());
     writeCaddyfileAtomic(content);          // Bug 90: chown root:caddy inside
@@ -1682,8 +1544,11 @@ function applyAllConfigs() {
       console.error('[CADDY] apply failed:', r.error);
     }
   } catch (e) { caddyError = e.message; console.error('[CADDY]', e.message); }
-  try { mitaOk = applyMitaConfig(); }
-  catch (e) { console.error('[MITA]', e.message); }
+  mitaOk = applyMitaConfig();
+  if (!mitaOk) {
+    mitaError = getLastMitaError();
+    console.error('[MITA] apply failed:', mitaError);
+  }
   // Hy2: only acts when installed (config file present); otherwise it's a
   // no-op success so user CRUD never fails just because Hy2 isn't deployed.
   try {
@@ -1691,7 +1556,7 @@ function applyAllConfigs() {
     hy2Ok = h.ok;
     if (!h.ok) { hy2Error = h.error || ''; console.error('[HY2] apply failed:', h.error); }
   } catch (e) { hy2Ok = false; hy2Error = e.message; console.error('[HY2]', e.message); }
-  return { caddyOk, mitaOk, hy2Ok, caddyError, hy2Error,
+  return { caddyOk, mitaOk, hy2Ok, caddyError, mitaError, hy2Error,
            servicesReloaded: caddyOk && mitaOk && hy2Ok };
 }
 
@@ -1699,7 +1564,7 @@ function applyAllConfigs() {
 const app    = express();
 const server = http.createServer(app);
 
-app.use(helmet({
+const panelSecurityOptions = {
   contentSecurityPolicy: {
     directives: {
       defaultSrc:      ["'self'"],
@@ -1719,7 +1584,27 @@ app.use(helmet({
     }
   },
   crossOriginEmbedderPolicy: false
-}));
+};
+const publicPanelSecurity = helmet(panelSecurityOptions);
+const loopbackPanelSecurity = helmet({
+  ...panelSecurityOptions,
+  contentSecurityPolicy: {
+    directives: {
+      ...panelSecurityOptions.contentSecurityPolicy.directives,
+      // Safari can upgrade local scripts and API requests even inside an SSH tunnel.
+      upgradeInsecureRequests: null
+    }
+  },
+  strictTransportSecurity: false
+});
+
+app.use((req, res, next) => {
+  const loopbackHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host || '');
+  const loopbackPeer = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  const directLocalHttp = loopbackHost && loopbackPeer && !req.socket.encrypted &&
+    req.headers['x-forwarded-proto'] === undefined;
+  return (directLocalHttp ? loopbackPanelSecurity : publicPanelSecurity)(req, res, next);
+});
 
 app.use(morgan('combined', {
   stream: { write: m => { try { fs.appendFileSync(LOG_PANEL, m); } catch {} } }
@@ -1797,7 +1682,7 @@ app.get('/api/me', requireAuth, (req, res) => {
 app.get('/api/config', requireAuth, (req, res) => {
   // v1.4.0: never leak the panel basic-auth bcrypt hash to the browser — expose
   // a boolean "set" flag instead so the UI can show whether a password exists.
-  const { adminPassHash, panelBasicAuthHash, ...safe } = cfg;
+  const { adminPassHash, panelBasicAuthHash, ispExit: _legacyIsp, ...safe } = cfg;
   safe.panelBasicAuthSet = !!panelBasicAuthHash;
   // Bug 143 (recurring): the UI also reads `version` from here (loadConfig +
   // settings render). The in-memory cfg.version can lag behind after an update
@@ -1975,9 +1860,49 @@ app.post('/api/config', requireAuth, (req, res) => {
       console.warn('[CONFIG] Caddy reload after config change failed:', e && e.message);
     }
   }
-  const { adminPassHash, ...safe } = cfg;
+  const { adminPassHash, ispExit: _legacyIsp, ...safe } = cfg;
   res.json({ ok: true, cfg: safe });
 });
+
+// Dedicated APIs never serialize ISP credentials or subprocess output.
+const isp = ispExit.controller(createIspRuntime({
+  renderCaddy: profile => buildCaddyfile(cfg, getAllUsers(), profile),
+  writeCaddy: writeCaddyfileAtomic,
+  caddyFile: resolvedCaddyFile,
+  caddyBin: resolvedCaddyBin,
+  legacyMitaEgress: () => ispExit.legacyMitaEgress(cfg)
+}));
+const ispJobs = new Map();
+const ispRoute = '/api/settings/isp-exit/:profile';
+const ispError = err => err instanceof ispExit.IspError ? err.code : 'systemError';
+const ispReply = action => (req, res) => {
+  try {
+    const name = ispExit.profileName(req.params.profile);
+    res.set('Cache-Control', 'no-store');
+    const result = action(name, req, res);
+    if (result) res.json(result);
+  } catch (err) { res.status(400).json({ error: ispError(err) }); }
+};
+
+app.get(ispRoute, requireAuth, ispReply(name => isp.status(name)));
+app.post(ispRoute + '/check', requireAuth, ispReply((name, req) => isp.check(name, req.body)));
+app.get(ispRoute + '/result/:id', requireAuth, ispReply((name, req) => {
+  const job = ispJobs.get(name);
+  if (!job || job.id !== req.params.id) throw new ispExit.IspError('unknownJob');
+  return job;
+}));
+app.put(ispRoute, requireAuth, ispReply((name, req, res) => {
+  if (ispJobs.get(name)?.pending) throw new ispExit.IspError('busy');
+  const job = { id: crypto.randomUUID(), pending: true };
+  ispJobs.set(name, job);
+  // Flush 202 before a Naive route change can drain the Caddy connection.
+  res.status(202).json(job);
+  setTimeout(() => {
+    try { job.profile = isp.save(name, req.body); }
+    catch (err) { job.error = ispError(err); }
+    finally { job.pending = false; }
+  }, 250);
+}));
 
 app.post('/api/config/password', requireAuth, (req, res) => {
   const { current, newPass } = req.body;
@@ -2080,6 +2005,8 @@ app.post('/api/backup/import', requireAuth, (req, res) => {
     // the live values so we don't point the restored server at the wrong host.
     const NETWORK_KEYS = ['domain', 'serverIp', 'naivePort', 'mieruPortStart', 'mieruPortEnd'];
     const incoming = { ...backup.config };
+    // Old single-profile backups never configure the independent ISP services.
+    delete incoming.ispExit;
 
     if (domainMode === 'current') {
       for (const k of NETWORK_KEYS) {
@@ -2132,6 +2059,7 @@ app.post('/api/backup/import', requireAuth, (req, res) => {
       servicesReloaded: apply.servicesReloaded,
       caddyOk: apply.caddyOk,
       mitaOk:  apply.mitaOk,
+      mitaError: apply.mitaError || undefined,
       caddyError: apply.caddyError || undefined,
       message: `Restored ${restored} user(s). ` +
         (domainMode === 'backup'
@@ -5367,7 +5295,11 @@ app.get('/api/diagnostics', requireAuth, async (_req, res) => {
       return (content.match(/^\s*basic_auth\s+\S+\s+\S+/gm) || []).length;
     })(),
     mitaStatus:   exec_('mita status 2>/dev/null'),
-    mitaConfig:   exec_('mita describe config 2>/dev/null'),
+    mitaConfig:   (() => {
+      const output = exec_('mita describe config 2>/dev/null');
+      const token = ispExit.readProfile('mieru').localToken;
+      return token ? output.replaceAll(token, '[ISP bridge credential]') : output;
+    })(),
     timeSynced:   exec_('timedatectl status 2>/dev/null').includes('synchronized: yes'),
     mitaStateFile: resolvedMitaFile,
     probeSecretSet: !!(cfg.probeSecret),
@@ -5395,9 +5327,11 @@ app.post('/api/service/:name/:action', requireAuth, (req, res) => {
       if (!v.ok)
         return res.status(409).json({ error: 'Caddyfile is invalid — not ' + action + 'ing caddy-naive: ' + v.error });
     }
-    // Bug 96: before a manual start/restart, clear any lingering systemd
-    //   "failed" state so the command is actually honoured (otherwise the
-    //   unit can stay failed → "no user found" / mita=failed).
+    if (svcName === 'mita' && (action === 'start' || action === 'restart')) {
+      if (!restartMieru()) return res.status(500).json({ error: getLastMitaError() });
+      return res.json({ ok: true, service: svcName, action });
+    }
+    // Clear systemd's start-limit counter before a manual start/restart.
     if (['start','restart'].includes(action)) {
       try { execSync(`systemctl reset-failed ${svcName} 2>/dev/null || true`, { timeout: 5000 }); } catch {}
     }

@@ -48,7 +48,7 @@ function extractBcrypt(text) {
 }
 
 // ── normalizeUpstream() — Bug 92 ─────────────────────────────────────────────
-// Caddy forward_proxy `upstream` only accepts a clean https:// URL. The panel
+// The legacy remote cascade uses HTTPS. The panel
 // already normalizes, but render() is also called directly from install.sh /
 // update.sh, so we normalize here too (single source of truth). Strips a leading
 // "naive+" (or any "<scheme>+") wrapper and upgrades a bare/http upstream to https.
@@ -296,7 +296,11 @@ function render(cfg, naiveUsers) {
 
   // ── v1.2.6: cascade — upstream proxy support ──────────────────────────────
   // Bug 92: normalize (strip "naive+" etc.) so forward_proxy gets clean https://.
-  const upstreamUrl = normalizeUpstream(cfg.upstream || '');
+  // The ISP bridge has a fixed loopback address; keep its HTTP CONNECT
+  // scheme separate from the existing HTTPS normalization for remote cascades.
+  const upstreamUrl = /^[a-f0-9]{48}$/.test(cfg.ispNaiveToken || '')
+    ? `http://isp:${cfg.ispNaiveToken}@127.0.0.1:12347`
+    : normalizeUpstream(cfg.upstream || '');
   const upstreamLine = upstreamUrl
     ? `\n    upstream ${upstreamUrl}`
     : '';

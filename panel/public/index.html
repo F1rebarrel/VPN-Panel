@@ -90,7 +90,7 @@
       <div>
         <div>F1rebarrel Panel</div>
         <div class="sidebar-product-label">Naive + Mieru</div>
-        <div class="sidebar-release"><span id="sidebar-version">v0.1.0</span></div>
+        <div class="sidebar-release"><span id="sidebar-version">v1.0.0</span></div>
       </div>
     </div>
     <nav class="sidebar-nav">
@@ -144,7 +144,7 @@
       <h2 class="topbar-title" id="topbar-title" data-i18n="nav.dashboard">Dashboard</h2>
       <div class="topbar-right">
         <div class="status-dot" id="ws-dot" title="Real-time connection"></div>
-        <span class="topbar-version" id="topbar-version">v0.1.0</span>
+        <span class="topbar-version" id="topbar-version">v1.0.0</span>
         <button class="ctrl-btn lang-btn" id="topbar-lang-btn" title="Switch language">RU</button>
         <button class="ctrl-btn" id="topbar-theme-btn" title="Toggle theme">
           <svg id="topbar-theme-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -731,6 +731,7 @@
               <input type="checkbox" id="s-cascade-enabled" />
               <span data-i18n="settings.cascadeEnable">Включить каскад (relay)</span>
             </label>
+            <p class="hint" data-i18n="ispExit.cascadeHint"></p>
             <p class="card-desc" style="margin:0 0 12px;font-size:12px;color:var(--text-muted)" data-i18n="settings.cascadeHy2Hint">ℹ Hysteria2 каскадируется автоматически через тот же Mieru-туннель (по владельцу процесса) — отдельный exit-адрес для Hy2 указывать не нужно. Достаточно заполнить Mieru exit ниже и включить эту галочку.</p>
             <div class="form-group">
               <label data-i18n="settings.cascadeNaiveUpstreamLabel">Naive upstream URL</label>
@@ -785,6 +786,7 @@
               <input type="checkbox" id="s-warp-enabled" />
               <span data-i18n="settings.warpEnable">Включить WARP (egress)</span>
             </label>
+            <p class="hint" data-i18n="ispExit.warpHint"></p>
             <label class="checkbox" style="margin-top:6px">
               <input type="checkbox" id="s-warp-persist" />
               <span data-i18n="settings.warpPersist">Добавить в автозагрузку (поднимать после перезагрузки). По умолчанию ВЫКЛ — безопаснее: после ребута WARP не поднимется сам, доступ к серверу гарантирован.</span>
@@ -880,12 +882,110 @@
         </div>
       </div>
 
+      <div class="card mt-4" id="card-isp-exit">
+        <div class="card-header">ISP Exit</div>
+        <div class="card-body">
+          <p class="card-desc" data-i18n="ispExit.networkPolicy"></p>
+          <div class="grid grid-2">
+          <section aria-labelledby="isp-naive-title">
+            <h4 id="isp-naive-title">Naive</h4>
+            <div class="badge badge-gray" id="isp-naive-status" role="status">…</div>
+            <label class="checkbox mt-2">
+              <input type="checkbox" id="isp-naive-enabled" />
+              <span data-i18n="ispExit.enable">Enable ISP</span>
+            </label>
+            <p class="hint" data-i18n="ispExit.profileHint"></p>
+            <div class="form-row mt-2">
+              <div class="form-group">
+                <label for="isp-naive-type" data-i18n="ispExit.type">Type</label>
+                <select id="isp-naive-type"><option value="socks5">SOCKS5</option><option value="http-connect">HTTP CONNECT</option></select>
+              </div>
+              <div class="form-group">
+                <label for="isp-naive-host" data-i18n="ispExit.host">Host</label>
+                <input type="text" id="isp-naive-host" placeholder="proxy.example.net" maxlength="253" autocomplete="off" />
+              </div>
+              <div class="form-group">
+                <label for="isp-naive-port" data-i18n="ispExit.port">Port</label>
+                <input type="number" id="isp-naive-port" min="1" max="65535" value="1080" />
+              </div>
+              <div class="form-group">
+                <label for="isp-naive-username" data-i18n="ispExit.username">Username</label>
+                <input type="text" id="isp-naive-username" maxlength="255" autocomplete="off" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="isp-naive-password" data-i18n="ispExit.password">Password</label>
+              <input type="password" id="isp-naive-password" maxlength="255" autocomplete="new-password" />
+              <small data-i18n="ispExit.keepPassword">Leave blank to keep the saved password.</small>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" data-action="isp-save" data-profile="naive" data-i18n="ispExit.save">Save</button>
+              <button type="button" class="btn btn-secondary" data-action="isp-check" data-profile="naive" data-i18n="ispExit.check">Check exit</button>
+              <button type="button" class="btn btn-ghost" data-action="isp-clear" data-profile="naive" data-i18n="ispExit.clearAuth">Remove authentication</button>
+            </div>
+            <p id="isp-naive-msg" class="msg-inline hidden" role="status"></p>
+          </section>
+          <section aria-labelledby="isp-mieru-title">
+            <h4 id="isp-mieru-title">Mieru</h4>
+            <div class="badge badge-gray" id="isp-mieru-status" role="status">…</div>
+            <label class="checkbox mt-2">
+              <input type="checkbox" id="isp-mieru-enabled" />
+              <span data-i18n="ispExit.enable">Enable ISP</span>
+            </label>
+            <p class="hint" data-i18n="ispExit.profileHint"></p>
+            <div class="form-row mt-2">
+              <div class="form-group">
+                <label for="isp-mieru-type" data-i18n="ispExit.type">Type</label>
+                <select id="isp-mieru-type"><option value="socks5">SOCKS5</option><option value="http-connect">HTTP CONNECT</option></select>
+              </div>
+              <div class="form-group">
+                <label for="isp-mieru-host" data-i18n="ispExit.host">Host</label>
+                <input type="text" id="isp-mieru-host" placeholder="proxy.example.net" maxlength="253" autocomplete="off" />
+              </div>
+              <div class="form-group">
+                <label for="isp-mieru-port" data-i18n="ispExit.port">Port</label>
+                <input type="number" id="isp-mieru-port" min="1" max="65535" value="1080" />
+              </div>
+              <div class="form-group">
+                <label for="isp-mieru-username" data-i18n="ispExit.username">Username</label>
+                <input type="text" id="isp-mieru-username" maxlength="255" autocomplete="off" />
+              </div>
+            </div>
+            <div class="form-group">
+              <label for="isp-mieru-password" data-i18n="ispExit.password">Password</label>
+              <input type="password" id="isp-mieru-password" maxlength="255" autocomplete="new-password" />
+              <small data-i18n="ispExit.keepPassword">Leave blank to keep the saved password.</small>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn btn-primary" data-action="isp-save" data-profile="mieru" data-i18n="ispExit.save">Save</button>
+              <button type="button" class="btn btn-secondary" data-action="isp-check" data-profile="mieru" data-i18n="ispExit.check">Check exit</button>
+              <button type="button" class="btn btn-ghost" data-action="isp-clear" data-profile="mieru" data-i18n="ispExit.clearAuth">Remove authentication</button>
+            </div>
+            <p id="isp-mieru-msg" class="msg-inline hidden" role="status"></p>
+          </section>
+          </div>
+        </div>
+      </div>
+
+      <div class="card mt-4" id="card-connection-schemes">
+        <div class="card-header" data-i18n="ispExit.schemesTitle">Connection layouts</div>
+        <div class="card-body">
+          <ul class="info-list">
+            <li class="info-row" data-i18n="ispExit.schemeCascade"></li>
+            <li class="info-row" data-i18n="ispExit.schemeNaive"></li>
+            <li class="info-row" data-i18n="ispExit.schemeMieru"></li>
+            <li class="info-row" data-i18n="ispExit.schemeWarp"></li>
+          </ul>
+          <p class="hint mt-2" data-i18n="ispExit.schemesNote"></p>
+        </div>
+      </div>
+
       <div class="card mt-4">
         <div class="card-header" data-i18n="settings.aboutTitle">About</div>
         <div class="card-body about-grid">
           <div>
             <div class="info-list">
-              <div class="info-row"><span data-i18n="settings.panelVersion">Panel Version</span><span id="about-version">v0.1.0</span></div>
+              <div class="info-row"><span data-i18n="settings.panelVersion">Panel Version</span><span id="about-version">v1.0.0</span></div>
               <div class="info-row"><span data-i18n="settings.author">Author</span><span>F1rebarrel</span></div>
             </div>
           </div>

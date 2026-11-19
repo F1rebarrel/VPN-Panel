@@ -292,6 +292,9 @@ function handleDelegatedClick(e) {
     case 'change-mieru-ports':   changeMieruPorts(); break;
     case 'save-sub-base-url':    saveSubBaseUrl(); break;
     case 'save-fake-site-url':   saveFakeSiteUrl(); break;
+    case 'isp-save': updateIspProfile(btn.dataset.profile, 'save'); break;
+    case 'isp-check': updateIspProfile(btn.dataset.profile, 'check'); break;
+    case 'isp-clear': clearIspAuth(btn.dataset.profile); break;
     case 'save-server-flag':     saveServerFlag(); break;
 
     // ── Federation page
@@ -411,7 +414,7 @@ function enterApp() {
 async function syncVersionDisplay() {
   try {
     const status = await api('GET', '/api/status');
-    const verStr = `v${status?.panel?.version || '0.1.0'}`;
+    const verStr = `v${status?.panel?.version || '1.0.0'}`;
     ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
       const el = document.getElementById(id);
       if (el) el.textContent = verStr;
@@ -487,7 +490,7 @@ async function loadConfig() {
     state.config = await api('GET', '/api/config');
     // Bug A (v1.3.2): update all three version displays, not just the topbar.
     {
-      const verStr = `v${state.config.version || '0.1.0'}`;
+      const verStr = `v${state.config.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -553,7 +556,7 @@ async function loadDashboard() {
 
     // Bug A (v1.3.2): keep all three version displays in sync from the dashboard.
     {
-      const verStr = `v${status.panel.version || '0.1.0'}`;
+      const verStr = `v${status.panel.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -1250,6 +1253,7 @@ async function downloadSubLink() {
 // ══════════════════════════════════════════════════════════════
 
 async function loadSettings() {
+  if (el('card-isp-exit')) void loadIspProfiles();
   try {
     const cfg = await api('GET', '/api/config');
     state.config = cfg;
@@ -1369,7 +1373,7 @@ async function loadSettings() {
 
     // Bug A (v1.3.2): keep all three version displays in sync.
     {
-      const verStr = `v${cfg.version || '0.1.0'}`;
+      const verStr = `v${cfg.version || '1.0.0'}`;
       ['about-version', 'sidebar-version', 'topbar-version'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.textContent = verStr;
@@ -1380,6 +1384,109 @@ async function loadSettings() {
     // is opened (the user may land here before visiting the keys page).
     applyFoolproofGates();
   } catch {}
+}
+
+const ispRequests = new Set();
+const ispClearAuth = new Set();
+const ispFields = ['type', 'host', 'port', 'username'];
+const ispPath = name => `/api/settings/isp-exit/${name}`;
+
+function renderIspStatus(name, profile) {
+  const status = el(`isp-${name}-status`);
+  const value = profile.state === 'unavailable' && !profile.blocked ? 'unconfirmed' : profile.state;
+  const color = { ready: 'green', disabled: 'gray', unavailable: 'red', unconfirmed: 'yellow' };
+  status.className = `badge badge-${color[value] || 'gray'}`;
+  status.textContent = t(`ispExit.${value}`) + (value === 'ready' && profile.ip ? ` · ${profile.ip}` : '');
+}
+
+function renderIspProfile(name, profile) {
+  el(`isp-${name}-enabled`).checked = profile.enabled;
+  for (const field of ispFields) el(`isp-${name}-${field}`).value = profile[field];
+  const password = el(`isp-${name}-password`);
+  password.value = '';
+  password.placeholder = profile.passwordSet ? '••••••••' : '';
+  ispClearAuth.delete(name);
+  renderIspStatus(name, profile);
+}
+
+function ispErrorMessage(error) {
+  const code = error?.message || error;
+  if (typeof code === 'string' && code.startsWith('missing_')) {
+    return t('ispExit.missingTool', { tool: code.slice(8) });
+  }
+  const key = `ispExit.${code}`;
+  const message = t(key);
+  return message === key ? t('ispExit.systemError') : message;
+}
+
+async function loadIspProfiles() {
+  await Promise.all(['naive', 'mieru'].map(async name => {
+    if (ispRequests.has(name)) return;
+    try {
+      const profile = await api('GET', ispPath(name), null, { silent: true });
+      if (!ispRequests.has(name)) renderIspProfile(name, profile);
+    } catch (error) {
+      renderIspStatus(name, { state: 'unconfirmed' });
+      showMsg(`isp-${name}-msg`, ispErrorMessage(error), false);
+    }
+  }));
+}
+
+function clearIspAuth(name) {
+  el(`isp-${name}-username`).value = '';
+  const password = el(`isp-${name}-password`);
+  password.value = '';
+  password.placeholder = '';
+  ispClearAuth.add(name);
+  showMsg(`isp-${name}-msg`, t('ispExit.clearPending'), 'info');
+}
+
+async function ispSaveResult(name, job) {
+  // Naive closes existing Caddy sessions on an enable/disable. Poll with
+  // retries only for transport errors, without resending the mutation.
+  for (let attempt = 0; job.pending && attempt < 75; attempt++) {
+    await new Promise(resolve => setTimeout(resolve, 1000));
+    job = await api('GET', ispPath(name) + '/result/' + job.id, null, { silent: true, retry: 8 });
+  }
+  if (job.error || job.pending) throw new Error(job.error || 'busy');
+}
+
+async function updateIspProfile(name, action) {
+  if (ispRequests.has(name)) return;
+  ispRequests.add(name);
+  const buttons = document.querySelectorAll(`[data-profile="${name}"]`);
+  buttons.forEach(button => { button.disabled = true; });
+  const prefix = `isp-${name}-`;
+  const data = {
+    enabled: el(prefix + 'enabled').checked,
+    type: el(prefix + 'type').value,
+    host: el(prefix + 'host').value,
+    port: Number(el(prefix + 'port').value),
+    username: el(prefix + 'username').value,
+    password: el(prefix + 'password').value
+  };
+  data.clearAuth = ispClearAuth.has(name) && !data.username && !data.password;
+  let refreshed = false;
+  try {
+    if (action === 'check') {
+      const result = await api('POST', ispPath(name) + '/check', data, { silent: true });
+      showMsg(prefix + 'msg', t('ispExit.checked', { ip: result.ip }), true);
+    } else {
+      showMsg(prefix + 'msg', t('ispExit.applying'), 'warning');
+      const job = await api('PUT', ispPath(name), data, { silent: true });
+      await ispSaveResult(name, job);
+      renderIspProfile(name, await api('GET', ispPath(name), null, { silent: true, retry: 8 }));
+      refreshed = true;
+      showMsg(prefix + 'msg', t('ispExit.saved'), true);
+    }
+  } catch (error) {
+    showMsg(prefix + 'msg', ispErrorMessage(error), false);
+  } finally {
+    try { if (!refreshed) renderIspStatus(name, await api('GET', ispPath(name), null, { silent: true })); }
+    catch { renderIspStatus(name, { state: 'unconfirmed' }); }
+    buttons.forEach(button => { button.disabled = false; });
+    ispRequests.delete(name);
+  }
 }
 
 // ── v1.4.0: external panel access UI ──────────────────────────────────────────
