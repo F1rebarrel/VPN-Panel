@@ -1564,7 +1564,7 @@ function applyAllConfigs() {
 const app    = express();
 const server = http.createServer(app);
 
-app.use(helmet({
+const panelSecurityOptions = {
   contentSecurityPolicy: {
     directives: {
       defaultSrc:      ["'self'"],
@@ -1584,7 +1584,27 @@ app.use(helmet({
     }
   },
   crossOriginEmbedderPolicy: false
-}));
+};
+const publicPanelSecurity = helmet(panelSecurityOptions);
+const loopbackPanelSecurity = helmet({
+  ...panelSecurityOptions,
+  contentSecurityPolicy: {
+    directives: {
+      ...panelSecurityOptions.contentSecurityPolicy.directives,
+      // Safari can upgrade local scripts and API requests even inside an SSH tunnel.
+      upgradeInsecureRequests: null
+    }
+  },
+  strictTransportSecurity: false
+});
+
+app.use((req, res, next) => {
+  const loopbackHost = /^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(req.headers.host || '');
+  const loopbackPeer = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+  const directLocalHttp = loopbackHost && loopbackPeer && !req.socket.encrypted &&
+    req.headers['x-forwarded-proto'] === undefined;
+  return (directLocalHttp ? loopbackPanelSecurity : publicPanelSecurity)(req, res, next);
+});
 
 app.use(morgan('combined', {
   stream: { write: m => { try { fs.appendFileSync(LOG_PANEL, m); } catch {} } }
