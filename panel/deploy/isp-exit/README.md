@@ -37,8 +37,9 @@ Xray и другие службы не используют этот UID и не
 
 Понадобятся Linux с systemd и поддержкой nftables/conntrack для IPv4 и IPv6,
 Node.js 20 LTS (20.10+) либо новее, curl, доверенные CA, `id`/`getent`,
-а также установленные Caddy с klzgrad/forwardproxy и Mita со штатным SOCKS5
-egress. Проверка IP обращается через прокси к `https://api64.ipify.org`.
+а также установленные Caddy с klzgrad/forwardproxy и Mita 3.38.0 или новее со
+штатным SOCKS5 egress и командой `mita replace config`. Проверка IP обращается
+через прокси к `https://api64.ipify.org`.
 Сервис панели применяет настройки от root. Redsocks устанавливать не нужно.
 Проверьте, что TCP-порты 12347 и 12348 на loopback свободны.
 

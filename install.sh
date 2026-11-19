@@ -573,7 +573,7 @@ resolve_panel_access_interactive() {
 # ── Bug 1: Setup fake site ────────────────────────────────────────────────────
 setup_fake_site() {
   log_step "$(t 'Создание фейкового сайта (probe resistance)' 'Setting up fake site (probe resistance)')"
-  mkdir -p "$FAKE_SITE_DIR"
+  install -d -m 755 "$FAKE_SITE_DIR"
   cat > "${FAKE_SITE_DIR}/index.html" <<FAKEHTML
 <!DOCTYPE html>
 <html lang="en">
@@ -613,7 +613,7 @@ PANEL_STUB_DIR="/var/www/panel-stub"
 PANEL_STUB_PAGE="${PANEL_STUB_DIR}/index.html"
 setup_panel_stub() {
   log_step "$(t 'Создание заглушки панели (panel-stub)' 'Setting up panel stub page (panel-stub)')"
-  mkdir -p "$PANEL_STUB_DIR"
+  install -d -m 755 "$PANEL_STUB_DIR"
   local asset="${PANEL_DIR}/assets/panel-stub.html"
   if [[ -f "$asset" ]]; then
     cp "$asset" "$PANEL_STUB_PAGE"
@@ -978,7 +978,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 # byte volume (bytes_read/size = 0, and successful tunnels are not logged at
 # all). The only reliable source for Naive traffic is the kernel: systemd's
 # per-unit IP accounting (cgroup net counters). The panel reads
-# IPIngressBytes / IPEgressBytes from `systemctl show caddy-naive`.
+# IPIngressBytes / IPEgressBytes from systemctl show caddy-naive.
 IPAccounting=yes
 
 [Install]
@@ -1108,7 +1108,7 @@ prepare_install_source() {
   fi
 
   local file
-  for file in VERSION panel/package.json panel/server/index.js panel/server/caddyTemplate.js panel/public/index.html install.sh update.sh uninstall.sh; do
+  for file in VERSION panel/package.json panel/server/index.js panel/server/caddyTemplate.js panel/server/mitaLifecycle.js panel/public/index.html install.sh update.sh uninstall.sh; do
     [[ -f "$PANEL_SOURCE/$file" ]] || die "Incomplete VPN-Panel checkout at $PANEL_SOURCE: missing $file"
   done
   # Deploy the scripts from the selected tree only if they target this fork.
@@ -1289,6 +1289,13 @@ VEREOF
 # Bug 61:  Caddy failure is non-fatal — install continues so the user can reach
 #          the panel UI and diagnose/fix from there.
 # Bug 62:  ACME port-wait loop warns if :443 is not listening after 60 s.
+caddy_listens() {
+  local main_pid
+  main_pid=$(systemctl show caddy-naive -p MainPID --value) || return 1
+  [[ "$main_pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  ss -H -ltnp "sport = :${NAIVE_PORT}" | grep -q "pid=${main_pid},"
+}
+
 start_services() {
   log_step "$(t 'Запуск сервисов' 'Starting services')"
 
@@ -1339,6 +1346,7 @@ start_services() {
   # Belt-and-suspenders: ensure the Caddyfile is right.
   chmod 640 "$CADDY_FILE" 2>/dev/null || true
 
+  write_mita_service
   systemctl daemon-reload
 
   # ── 5. caddy-naive (Bug 61: non-fatal — continue if Caddy fails) ─────────────
@@ -1353,10 +1361,10 @@ start_services() {
     # Bug 58: wait up to 60s for port 443 to appear (ACME challenge may delay it)
     local _port_wait=0
     while [[ $_port_wait -lt 30 ]]; do
-      ss -tlnp 2>/dev/null | grep -q ":${NAIVE_PORT} " && break
+      caddy_listens && break
       sleep 2; (( ++_port_wait ))
     done
-    if ! ss -tlnp 2>/dev/null | grep -q ":${NAIVE_PORT} "; then
+    if ! caddy_listens; then
       log_warn "$(t "caddy-naive ещё не слушает :${NAIVE_PORT} после 60 с — ACME challenge может быть в процессе" \
                    "caddy-naive not yet listening on :${NAIVE_PORT} after 60 s — ACME challenge may still be running")"
       log_warn "$(t 'Проверьте: dig +short $DOMAIN, journalctl -u caddy-naive -n 50' \
@@ -1372,39 +1380,13 @@ start_services() {
       'caddy-naive is not active — install continues. After opening the panel run: bash update.sh --repair')"
   fi
 
-  # Bug 4: mita crashes when started with empty users[].
-  # Apply portBindings config, but only start mita after first user is added.
-  write_mita_service
   systemctl enable mita 2>/dev/null || true
-  if mita apply config "$MITA_STATE_FILE" 2>/dev/null; then
-    log_info "$(t 'mita config применён ✓' 'mita config applied ✓')"
+  if node "$PANEL_DIR/server/mitaLifecycle.js" "$MITA_STATE_FILE"; then
+    log_info "$(t 'Начальная конфигурация Mita сохранена; служба ждёт первого пользователя' \
+                 'Initial Mita configuration saved; service waits for its first user')"
   else
-    log_warn "$(t 'mita apply config вернул ошибку — проверьте: mita status' \
-               'mita apply config returned non-zero — check: mita status')"
-  fi
-  local _mita_users
-  # Bug 101: parse with node (UTF-8-safe), path passed as env data.
-  _mita_users=$(MITA_STATE_FILE="$MITA_STATE_FILE" node -e '
-    try {
-      const d = JSON.parse(require("fs").readFileSync(process.env.MITA_STATE_FILE, "utf8"));
-      process.stdout.write(String((d.users || []).length));
-    } catch (_) { process.stdout.write("0"); }
-  ' 2>/dev/null || echo 0)
-  if [[ "$_mita_users" -gt 0 ]]; then
-    # Bug 75: the daemon (mita run) starting is NOT enough — the proxy stays in
-    # state IDLE until `mita start` is issued. Restart the daemon, then start the
-    # proxy so it actually binds the configured ports.
-    systemctl restart mita 2>/dev/null || true
-    sleep 1
-    if mita start 2>/dev/null; then
-      log_info "$(t 'mita запущен ✓' 'mita started ✓')"
-    else
-      log_warn "$(t 'mita не запустился — journalctl -u mita -n 30 / mita status' \
-                   'mita failed to start — journalctl -u mita -n 30 / mita status')"
-    fi
-  else
-    log_info "$(t 'mita: нет пользователей — сервис запустится автоматически после добавления первого пользователя' \
-               'mita: no users yet — service will start automatically after first user is added via panel')"
+    log_warn "$(t 'Не удалось сохранить начальную конфигурацию Mita — journalctl -u mita -n 30' \
+                 'Failed to save initial Mita configuration — journalctl -u mita -n 30')"
   fi
 
   # PM2 panel
@@ -1430,20 +1412,59 @@ start_services() {
 }
 
 # ── Bug 14: smoke_test_configs() — create test user, validate config downloads ─
+smoke_wait_for_apply() {
+  local panel_url=$1 cookie_file=$2 result attempt
+  for (( attempt = 0; attempt < 20; ++attempt )); do
+    result=$(curl -sf --max-time 3 -b "$cookie_file" "$panel_url/api/apply-status" | node -e '
+      try {
+        const state = JSON.parse(require("fs").readFileSync(0, "utf8"));
+        if (state.running === false && state.at) {
+          process.stdout.write(state.caddyOk === true && state.mitaOk === true ? "ok" : "failed");
+        }
+      } catch {}
+    ') || result=''
+    case "$result" in
+      ok) return 0 ;;
+      failed) return 1 ;;
+    esac
+    sleep 1
+  done
+  return 1
+}
+
+smoke_mita_key_revoked() {
+  local test_user=$1 active
+  active=$(systemctl show mita -p ActiveState --value) || return 1
+  # Called only after the delete's full replacement has been confirmed by the API.
+  case "$active" in
+    inactive) [[ $(systemctl show mita -p MainPID --value) == 0 ]] ;;
+    active) NODE_MITA_RUNTIME="$PANEL_DIR/server/mitaLifecycle.js" SMOKE_USER="$test_user" node -e '
+      const state = require(process.env.NODE_MITA_RUNTIME).readMitaConfig();
+      if (!Array.isArray(state.users) || state.users.some(user => user.name === process.env.SMOKE_USER)) {
+        process.exit(1);
+      }
+    ' 2>/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
 smoke_test_configs() {
   log_step "$(t 'Smoke-тест конфигов клиента' 'Smoke test: client config validation')"
-  local test_user="smoke_test_user"
-  local test_pass="smoke_pass_123"
-  local test_email="smoke@test.local"
+  local test_user test_pass test_email
+  test_user="smoke_$(openssl rand -hex 8)"
+  test_pass=$(openssl rand -hex 16)
+  test_email="${test_user}@test.local"
   local panel_url="http://127.0.0.1:3000"
   local pass=0 fail=0
   local cookie_file; cookie_file=$(mktemp)
 
   # Login
   local login_res
-  login_res=$(curl -sf -c "$cookie_file" -X POST "$panel_url/api/login" \
-    -H "Content-Type: application/json" \
-    -d "{\"username\":\"admin\",\"password\":\"$ADMIN_PASS\"}" 2>/dev/null) || true
+  login_res=$(SMOKE_ADMIN_USER="${ADMIN_USER:-admin}" SMOKE_ADMIN_PASS="$ADMIN_PASS" node -e '
+    const { SMOKE_ADMIN_USER: username, SMOKE_ADMIN_PASS: password } = process.env;
+    process.stdout.write(JSON.stringify({ username, password }));
+  ' | curl -sf --max-time 10 -c "$cookie_file" -X POST "$panel_url/api/login" \
+    -H "Content-Type: application/json" --data-binary @- 2>/dev/null) || true
 
   if echo "$login_res" | grep -q '"ok":true'; then
     echo -e "  ${GREEN}✓${NC} smoke login OK"; (( ++pass ))
@@ -1467,6 +1488,12 @@ smoke_test_configs() {
   else
     echo -e "  ${RED}✗${NC} smoke test user creation failed"; (( ++fail ))
     rm -f "$cookie_file"; return 0
+  fi
+
+  if smoke_wait_for_apply "$panel_url" "$cookie_file"; then
+    echo -e "  ${GREEN}✓${NC} smoke test key applied"; (( ++pass ))
+  else
+    echo -e "  ${RED}✗${NC} smoke test key apply failed (check /api/apply-status)"; (( ++fail ))
   fi
 
   # Fetch naive config
@@ -1514,8 +1541,12 @@ smoke_test_configs() {
   fi
 
   # Cleanup test user
-  curl -sf -b "$cookie_file" -X DELETE "$panel_url/api/users/$user_id" > /dev/null 2>&1 || true
-  echo -e "  ${GREEN}✓${NC} smoke test user cleaned up"
+  if curl -sf --max-time 10 -b "$cookie_file" -X DELETE "$panel_url/api/users/$user_id" > /dev/null 2>&1 &&
+     smoke_wait_for_apply "$panel_url" "$cookie_file" && smoke_mita_key_revoked "$test_user"; then
+    echo -e "  ${GREEN}✓${NC} smoke test user cleaned up, Mieru key revoked"; (( ++pass ))
+  else
+    echo -e "  ${RED}✗${NC} smoke test key revocation not confirmed (user: $test_user)"; (( ++fail ))
+  fi
   rm -f "$cookie_file"
 
   echo ""
@@ -1539,11 +1570,11 @@ smoke_test() {
 
   # caddy-naive checks
   chk "caddy-naive version"          "timeout 5 $CADDY_BIN version || $CADDY_BIN --version"
-  chk "caddy-naive.service active"   "systemctl is-active caddy-naive"
-  chk "caddy-naive port :${NAIVE_PORT} listening" \
-      "ss -tlnup sport = :${NAIVE_PORT} 2>/dev/null | grep -q :${NAIVE_PORT}"
+  chk "caddy-naive.service active"   "systemctl is-active --quiet caddy-naive"
+  chk "caddy-naive TCP port :${NAIVE_PORT} owned by the service" "caddy_listens"
   chk "Caddyfile present"            "[[ -f $CADDY_FILE ]]"
-  chk "fake-site index.html present" "[[ -f ${FAKE_SITE_DIR}/index.html ]]"
+  chk "fake-site index.html readable by caddy" "runuser -u caddy -- test -r \"$FAKE_SITE_DIR/index.html\""
+  chk "panel-stub index.html readable by caddy" "runuser -u caddy -- test -r \"$PANEL_STUB_PAGE\""
 
   # mita tests
   chk "mita.service enabled"         "systemctl is-enabled mita"

@@ -90,6 +90,18 @@ function mieruEgress(profile) {
   };
 }
 
+function legacyMitaEgress(cfg) {
+  if (!cfg.cascadeEnabled || cfg.cascadeMieru?.host || !cfg.cascadeMieruEgress?.proxies?.length) return {};
+  return {
+    proxies: cfg.cascadeMieruEgress.proxies,
+    rules: cfg.cascadeMieruEgress.rules || [{ ipRanges: ['*'], domainNames: ['*'], action: 'DIRECT' }]
+  };
+}
+
+function configuredMitaEgress(cfg, profile = readProfile('mieru')) {
+  return profile.enabled ? mieruEgress(profile) : legacyMitaEgress(cfg);
+}
+
 // The config files are independent of config.json and of the full panel backup.
 function controller(runtime) {
   const locked = new Set();
@@ -142,4 +154,4 @@ function controller(runtime) {
 }
 
 module.exports = { ports, profileName, validHost, readProfile, writeProfile, validate, publicProfile,
-  naiveUrl, mieruEgress, controller, IspError };
+  naiveUrl, mieruEgress, configuredMitaEgress, legacyMitaEgress, controller, IspError };

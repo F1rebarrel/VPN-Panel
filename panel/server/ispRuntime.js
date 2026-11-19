@@ -8,6 +8,7 @@ const { createHash } = require('node:crypto');
 const { execFileSync } = require('node:child_process');
 const { ports, profileName, readProfile, writeProfile, naiveUrl, mieruEgress, IspError } = require('./ispExit');
 const { createBridge } = require('./ispTunnel');
+const { readMitaConfig } = require('./mitaLifecycle');
 
 const services = { naive: 'caddy-naive.service', mieru: 'mita.service' };
 const worker = name => `vpn-panel-isp@${name}.service`;
@@ -81,8 +82,15 @@ function tableExists(run) {
 }
 
 function firewall(uid, run, check = false) {
-  const input = nftRules(uid, tableExists(run));
-  run('nft', [...(check ? ['-c'] : []), '-f', '-'], { input });
+  const rules = nftRules(uid, tableExists(run));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpn-panel-nft-'));
+  const file = path.join(dir, 'mieru.nft');
+  try {
+    fs.writeFileSync(file, rules, { mode: 0o600 });
+    // nftables 1.0.9 rejects /dev/stdin when Node supplies a pipe. Keep the
+    // delete and add in the same transaction so the old filter stays on error.
+    run('nft', [...(check ? ['-c'] : []), '-f', file]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
   if (!check) writeReceipt('mieru', { uid, rules: firewallDigest(run) });
 }
 
@@ -92,6 +100,11 @@ function firewallDigest(run) {
 
 function readReceipt(name) {
   return JSON.parse(fs.readFileSync(path.join(receipts, name + '.json'), 'utf8'));
+}
+
+function hasMitaFirewall(uid, run) {
+  const receipt = readReceipt('mieru');
+  return receipt.uid === uid && receipt.rules === firewallDigest(run);
 }
 
 function writeReceipt(name, value) {
@@ -133,11 +146,8 @@ function checkCaddyRoute(bin, content, profile, run) {
 }
 
 function protectedRuntime(name, profile, options, run) {
+  if (name === 'mieru') return hasMitaFirewall(mitaUid(run), run);
   const receipt = readReceipt(name);
-  if (name === 'mieru') {
-    const uid = mitaUid(run);
-    return receipt.uid === uid && receipt.rules === firewallDigest(run);
-  }
   const invocation = show(services.naive, 'InvocationID', run);
   if (!invocation || receipt.invocation !== invocation || receipt.route !== digest(naiveUrl(profile))) return false;
   checkCaddyRoute(options.caddyBin, fs.readFileSync(options.caddyFile), profile, run);
@@ -158,43 +168,44 @@ function verifyUnits(name, run) {
     throw new IspError('missingUnits');
 }
 
-function applyMitaEgress(egress, run) {
+function applyMitaEgress(config, egress, run) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'vpn-panel-ispexit-'));
-  const file = path.join(dir, 'mita-egress.json');
+  const file = path.join(dir, 'mita-config.json');
   try {
-    fs.writeFileSync(file, JSON.stringify({ egress }), { mode: 0o600 });
-    run('mita', ['apply', 'config', file], { timeout: 12000 });
+    const next = { ...config };
+    if (Object.keys(egress).length) next.egress = egress;
+    else delete next.egress;
+    fs.writeFileSync(file, JSON.stringify(next), { mode: 0o600 });
+    run('mita', ['replace', 'config', file], { timeout: 12000 });
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
-}
-
-function captureMitaEgress(run) {
-  const raw = run('mita', ['describe', 'config']);
-  const config = JSON.parse(raw.slice(raw.indexOf('{'), raw.lastIndexOf('}') + 1));
-  return config.egress || {};
 }
 
 function reconcileMita(profile, run) {
   if (!profile.enabled) return;
   let current;
   for (let attempt = 0; attempt < 15; attempt++) {
-    try { current = captureMitaEgress(run); break; }
+    try { current = readMitaConfig(run); break; }
     catch { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 200); }
   }
   if (!current) throw new IspError('mitaInactive');
+  // An empty daemon has no traffic to reconcile. The next full apply writes
+  // its bindings and ISP egress together, under the pre-start UID filter.
+  if (!current.users?.length) return;
   const expected = mieruEgress(profile);
-  const [proxy] = current.proxies || [];
-  const [rule] = current.rules || [];
-  const endpointMatches = current.proxies?.length === 1 && proxy.name === 'vpn-panel-isp' &&
+  const egress = current.egress || {};
+  const [proxy] = egress.proxies || [];
+  const [rule] = egress.rules || [];
+  const endpointMatches = egress.proxies?.length === 1 && proxy.name === 'vpn-panel-isp' &&
     proxy.protocol === 'SOCKS5_PROXY_PROTOCOL' && proxy.host === '127.0.0.1' && proxy.port === ports.mieru &&
     proxy.socks5Authentication?.user === 'isp' && proxy.socks5Authentication?.password === profile.localToken;
-  const ruleMatches = current.rules?.length === 1 && rule.action === 'PROXY' &&
+  const ruleMatches = egress.rules?.length === 1 && rule.action === 'PROXY' &&
     rule.ipRanges?.join(',') === '*' && rule.domainNames?.join(',') === '*' &&
     rule.proxyNames?.join(',') === 'vpn-panel-isp';
   if (endpointMatches && ruleMatches) return;
   // A node may have lost power between saving the profile and applying the
   // egress patch. The pre-start filter already blocks the stale direct route.
   if (/\bRUNNING\b/.test(run('mita', ['status']))) run('mita', ['stop']);
-  applyMitaEgress(expected, run);
+  applyMitaEgress(current, expected, run);
   run('mita', ['start']);
 }
 
@@ -297,12 +308,16 @@ function createRuntime(options, run = command) {
             system('restart', worker(name));
             probe(next, run, name);
           },
-          rollback() { writeProfile(name, previous); system('restart', worker(name)); },
-          contain() { system('stop', worker(name)); }
+          rollback() {
+            writeProfile(name, previous);
+            if (!hasMitaFirewall(uid, run)) throw new IspError('rollbackFailed');
+            system('restart', worker(name));
+          },
+          contain() { system('stop', unit); }
         };
       }
 
-      const before = captureMitaEgress(run);
+      const before = readMitaConfig(run);
       const after = next.enabled ? mieruEgress(next) : options.legacyMitaEgress();
       const removeFirewall = () => {
         if (tableExists(run)) run('nft', ['delete', 'table', 'inet', table]);
@@ -316,10 +331,10 @@ function createRuntime(options, run = command) {
             writeProfile(name, next);
             system('restart', worker(name));
             probe(next, run, name);
-            applyMitaEgress(after, run);
+            applyMitaEgress(before, after, run);
           } else {
             // Clear the ISP route before committing the explicit disable.
-            applyMitaEgress(after, run);
+            applyMitaEgress(before, after, run);
             writeProfile(name, next);
             system('stop', worker(name));
           }
@@ -331,7 +346,8 @@ function createRuntime(options, run = command) {
           // Keep the filter throughout rollback; only remove after the old
           // explicitly disabled state is fully restored.
           writeProfile(name, previous.localToken ? previous : { ...previous, localToken: next.localToken });
-          applyMitaEgress(before, run);
+          if (previous.enabled && !hasMitaFirewall(uid, run)) throw new IspError('rollbackFailed');
+          applyMitaEgress(before, before.egress || {}, run);
           system(previous.enabled ? 'restart' : 'stop', worker(name));
           system('restart', unit);
           if (!active(unit)) throw new IspError('applyFailed');

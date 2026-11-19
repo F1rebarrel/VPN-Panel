@@ -4,11 +4,13 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const http = require('node:http');
 const net = require('node:net');
+const fs = require('node:fs');
+const path = require('node:path');
 const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { controller, validate, publicProfile, naiveUrl, mieruEgress } = require('../panel/server/ispExit');
 const { createBridge } = require('../panel/server/ispTunnel');
-const { mitaUid, nftRules, probe, checkCaddyRoute } = require('../panel/server/ispRuntime');
+const { mitaUid, nftRules, firewall, probe, checkCaddyRoute } = require('../panel/server/ispRuntime');
 const { render } = require('../panel/server/caddyTemplate');
 
 function curl(args, input) {
@@ -128,13 +130,51 @@ test('legacy Caddy cascade, scoped Naive upstream, and exact Mieru UID guard', (
   }), '198.51.100.20');
 });
 
-async function listen(server, t) {
+test('nft check and apply use a private regular file and clean it up even on failure', t => {
+  const receiptDir = '/run/vpn-panel-isp';
+  const mkdirSync = fs.mkdirSync;
+  const writeFileSync = fs.writeFileSync;
+  t.mock.method(fs, 'mkdirSync', (...args) => args[0] === receiptDir ? undefined : mkdirSync(...args));
+  t.mock.method(fs, 'writeFileSync', (...args) => args[0] === path.join(receiptDir, 'mieru.json')
+    ? undefined : writeFileSync(...args));
+
+  for (const { check, fails } of [
+    { check: true, fails: false }, { check: false, fails: false }, { check: false, fails: true }
+  ]) {
+    let file;
+    let applied = false;
+    const run = (bin, args, options) => {
+      assert.equal(bin, 'nft');
+      if (args[0] === 'list') return 'table inet xray\ntable inet vpn_panel_isp_mieru';
+      if (args[0] === '-s') {
+        assert.equal(fs.existsSync(file), false);
+        return 'fixture rules';
+      }
+      file = args.at(-1);
+      assert.deepEqual(args, [...(check ? ['-c'] : []), '-f', file]);
+      assert.equal(options, undefined);
+      const stat = fs.statSync(file);
+      assert.ok(stat.isFile());
+      assert.equal(stat.mode & 0o777, 0o600);
+      assert.equal(fs.statSync(path.dirname(file)).mode & 0o777, 0o700);
+      assert.equal(fs.readFileSync(file, 'utf8'), nftRules(982, true));
+      if (fails) throw new Error('nft rejected the replacement');
+      applied = !check;
+    };
+    if (fails) assert.throws(() => firewall(982, run, check), /nft rejected/);
+    else firewall(982, run, check);
+    assert.equal(applied, !check && !fails);
+    assert.equal(fs.existsSync(path.dirname(file)), false);
+  }
+});
+
+async function listen(server, t, port = 0) {
   const sockets = new Set();
   server.on('connection', socket => {
     sockets.add(socket);
     socket.once('close', () => sockets.delete(socket));
   });
-  server.listen(0, '127.0.0.1');
+  server.listen(port, '127.0.0.1');
   await once(server, 'listening');
   t.after(() => { sockets.forEach(socket => socket.destroy()); return new Promise(resolve => server.close(resolve)); });
   return server.address().port;
@@ -188,4 +228,41 @@ test('loopback bridges pass domains through both upstream proxy types and fail w
   }
   await Promise.all([httpProxy, socksProxy].map(server => new Promise(resolve => server.close(resolve))));
   await Promise.all(clients.map(request => assert.rejects(request())));
+});
+
+test('restarting the Mieru bridge interrupts its old tunnel and accepts fresh tunnels', { timeout: 10000 }, async t => {
+  let requests = 0;
+  const proxy = http.createServer();
+  proxy.on('connect', (_req, socket) => {
+    socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    if (++requests === 1) {
+      socket.once('data', () => socket.write('HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nold'));
+    } else {
+      testResponse(socket);
+    }
+  });
+  const proxyPort = await listen(proxy, t);
+  const profile = validate({ ...input, type: 'http-connect', host: '127.0.0.1', port: proxyPort });
+  const bridge = createBridge('mieru', profile);
+  let accepted;
+  bridge.on('connection', socket => { accepted = socket; });
+  const port = await listen(bridge, t);
+  const args = ['--disable', '--no-buffer', '--silent', '--fail', '--max-time', '3', '--config', '-',
+    '--noproxy', '', '--proxy', 'socks5h://127.0.0.1:' + port, 'http://destination.example.test/'];
+  const auth = 'proxy-user = "isp:' + profile.localToken + '"\n';
+  const old = spawn('curl', args, { stdio: ['pipe', 'pipe', 'ignore'] });
+  old.stdin.end(auth);
+  const oldExit = once(old, 'exit');
+  const [chunk] = await once(old.stdout, 'data');
+  assert.equal(chunk.toString(), 'old');
+
+  accepted.destroy();
+  await new Promise(resolve => bridge.close(resolve));
+  const [code] = await oldExit;
+  assert.notEqual(code, 0, 'the old tunnel must not resume');
+  await assert.rejects(curl(args, auth));
+
+  await listen(createBridge('mieru', profile), t, port);
+  assert.equal(await curl(args, auth), 'OK');
+  assert.equal(requests, 2);
 });

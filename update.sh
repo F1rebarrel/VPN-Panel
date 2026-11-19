@@ -915,18 +915,14 @@ rebuild_mita_state_direct() {
       }
     }
 
+    const egress = require('./server/ispExit').configuredMitaEgress(cfg);
+    if (Object.keys(egress).length) state.egress = egress;
+
     const tmp = '$MITA_STATE_FILE' + '.new';
     fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
     fs.renameSync(tmp, '$MITA_STATE_FILE');
     console.log('[mita-state] wrote', users.length, 'user(s)');
     db.close();
-    // Bug 151: fail LOUDLY (non-zero exit) if we ended up with mieru users in
-    // the DB but somehow wrote an empty users[] — that is exactly the broken
-    // state that crashes mita with 'no user found'.
-    if (users.length === 0) {
-      const total = db ? 0 : 0;
-      console.error('[mita-state] WARNING: 0 mieru users written — mita will idle until a key exists');
-    }
   " ) || {
     # Bug 151: do NOT swallow the error (was `2>/dev/null`). A failed rebuild
     # must be visible so the operator knows mita-state.json may be stale.
@@ -935,27 +931,11 @@ rebuild_mita_state_direct() {
   }
   log_info "mita-state.json rebuilt ✓"
 
-  # Bug 151: after rebuilding the config, make sure mita actually comes up with
-  # the restored users instead of staying in a failed restart loop. Clear the
-  # systemd failure counter, (re)start, and verify. If there are NO mieru users
-  # yet, leave mita stopped (idle) on purpose — starting it empty is what causes
-  # the 'no user found' FATAL loop (foolproofing, see Доработка 2 / BUG-151).
-  local mieru_count
-  mieru_count=$(grep -c '"name"' "$MITA_STATE_FILE" 2>/dev/null || echo 0)
-  if [[ "${mieru_count:-0}" -gt 0 ]]; then
-    systemctl reset-failed mita 2>/dev/null || true
-    if command -v mita &>/dev/null; then mita apply config "$MITA_STATE_FILE" 2>/dev/null || true; fi
-    systemctl restart mita 2>/dev/null || systemctl start mita 2>/dev/null || true
-    sleep 1
-    if systemctl is-active --quiet mita 2>/dev/null; then
-      log_info "mita active with ${mieru_count} user(s) ✓"
-    else
-      log_warn "mita not active after rebuild — check: journalctl -u mita -n 50"
-    fi
+  if node "$PANEL_DIR/server/mitaLifecycle.js" "$MITA_STATE_FILE"; then
+    log_info "Mita configuration replaced ✓"
   else
-    log_info "No mieru keys yet — leaving mita idle (it will start after the first key)"
-    systemctl stop mita 2>/dev/null || true
-    systemctl reset-failed mita 2>/dev/null || true
+    log_warn "Mita configuration could not be applied — check: journalctl -u mita -n 50"
+    return 1
   fi
 }
 
@@ -2031,14 +2011,7 @@ FAKEHTML
   rebuild_caddyfile_direct
   rebuild_mita_state_direct
 
-  # Step 4: apply mita config
-  if [[ -f "$MITA_STATE_FILE" ]]; then
-    mita apply config "$MITA_STATE_FILE" 2>/dev/null && \
-      log_info "mita config applied ✓" || \
-      log_warn "mita apply returned non-zero — check: mita status"
-  fi
-
-  # Step 5: reload/restart services
+  # Step 4: reload/restart Caddy
   systemctl daemon-reload
   # Bug 79: make sure the caddy user can read its config before (re)starting
   fix_caddy_perms
@@ -2054,9 +2027,6 @@ FAKEHTML
     log_warn "caddy-naive restart failed — journalctl -u caddy-naive -n 20:"
     journalctl -u caddy-naive -n 20 --no-pager 2>/dev/null || true
   fi
-  systemctl restart mita 2>/dev/null && log_info "mita restarted ✓" || \
-    log_warn "mita restart failed — journalctl -u mita -n 20"
-
   # v1.8.0 (Hy2 Sub-stage C): if Hy2 is installed, restart it too. The panel
   # rewrites /etc/hysteria/config.yaml's userpass map from the SQLite pool on its
   # next applyAllConfigs(), so a repair keeps Hy2 users in sync (no data loss).
