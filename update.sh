@@ -54,6 +54,10 @@ VERSION_FILE="/etc/rixxx-panel/version"
 BACKUP_DIR="/etc/rixxx-panel/backups"
 DB_PATH="/var/lib/rixxx-panel/db.sqlite"
 MITA_STATE_FILE="/var/lib/rixxx-panel/mita-state.json"
+SYSTEMD_UNIT_DIR="/etc/systemd/system"
+SYSTEM_NODE="/usr/bin/node"
+ISP_DEPLOY="$PANEL_DIR/deploy/isp-exit"
+ISP_STATE="/etc/rixxx-panel/isp-profiles"
 
 REPO_URL="https://github.com/F1rebarrel/VPN-Panel"
 REPO_BRANCH="main"
@@ -183,6 +187,7 @@ load_config() {
   CADDY_BIN=$(jq -r '.caddyBin     // "/usr/local/bin/caddy-naive"' "$PANEL_CONFIG")
   CADDY_FILE=$(jq -r '.caddyFile   // "/etc/caddy-naive/Caddyfile"' "$PANEL_CONFIG")
   CADDY_CONFIG_DIR=$(jq -r '.caddyConfigDir // "/etc/caddy-naive"'  "$PANEL_CONFIG")
+  MITA_STATE_FILE=$(jq -r '.mitaStateFile // "/var/lib/rixxx-panel/mita-state.json"' "$PANEL_CONFIG")
   FAKE_SITE_DIR=$(jq -r '.fakeSiteDir   // "/var/www/fake-site"'    "$PANEL_CONFIG")
   # v1.4.0: external panel access
   PANEL_DOMAIN=$(jq -r '.panelDomain // ""'            "$PANEL_CONFIG")
@@ -233,7 +238,7 @@ SYSCTL
     || log_warn "Could not apply IPv6 sysctl"
 
   # Restart mita so it re-resolves over IPv4 and drops the error backlog.
-  systemctl restart mita 2>/dev/null || true
+  systemctl try-restart mita 2>/dev/null || true
 }
 
 # Bug A (v1.3.1) / Bug 104 (v1.4.2): the panel UI shows cfg.version read from
@@ -515,7 +520,8 @@ auto_backup() {
 
   $DRY_RUN && { log_dry "Would create backup at $bdir"; echo "$bdir"; return; }
 
-  mkdir -p "$bdir"
+  mkdir -p "$BACKUP_DIR"
+  bdir=$(mktemp -d "$bdir.XXXXXX") || die "Could not create a private backup directory"
   [[ -f "$CADDY_FILE"      ]] && cp "$CADDY_FILE"       "$bdir/Caddyfile"      || true
   [[ -f "$MITA_STATE_FILE" ]] && cp "$MITA_STATE_FILE"  "$bdir/mita-state.json" || true
   [[ -f "$PANEL_CONFIG"    ]] && cp "$PANEL_CONFIG"     "$bdir/config.json"    || true
@@ -576,78 +582,145 @@ get_caddy_version_file() {
   fi
 }
 
-# ── v1.2.3: Rebuild Caddyfile via panel API (rebuild-all endpoint) ────────────
-# Used by --repair. Avoids duplicating build logic from index.js.
-rebuild_via_api() {
-  log_step "Rebuilding Caddyfile + mita config via panel API (/api/services/rebuild-all)"
-  local panel_url="http://127.0.0.1:3000"
-
-  # We need a session cookie; read admin credentials from config
-  local admin_user; admin_user=$(jq -r '.adminUser // "admin"' "$PANEL_CONFIG")
-
-  # Try to get admin password hash and call API with session auth
-  # The panel must be running for this to work
-  if ! curl -sf "$panel_url/" -o /dev/null 2>/dev/null; then
-    log_warn "Panel not responding at :3000 — rebuilding configs directly"
-    rebuild_caddyfile_direct
-    rebuild_mita_state_direct
-    return
+load_isp_unit_helpers() {
+  local deploy=$1 script_dir
+  if [[ ! -r "$deploy/unit-files.sh" ]]; then
+    script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+    deploy="$script_dir/panel/deploy/isp-exit"
   fi
+  [[ -r "$deploy/unit-files.sh" ]] || die "ISP unit helper is missing: $deploy/unit-files.sh"
+  source "$deploy/unit-files.sh"
+}
 
-  log_info "Panel is running — calling /api/services/rebuild-all"
-  # We can't use credentials here without the plaintext password, so fall back to direct rebuild
-  # The panel itself will reload Caddy after next user interaction.
-  # For repair we rebuild directly from DB to be safe.
-  rebuild_caddyfile_direct
-  rebuild_mita_state_direct
+verify_caddy_route() {
+  ISP_SERVER="$1" ISP_CADDY_BIN="$2" ISP_CADDYFILE="$3" "$SYSTEM_NODE" <<'NODE' 2>/dev/null
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { ISP_SERVER, ISP_CADDY_BIN, ISP_CADDYFILE } = process.env;
+const profile = require(ISP_SERVER + '/ispExit').readProfile('naive');
+if (profile.enabled) {
+  require(ISP_SERVER + '/ispRuntime').checkCaddyRoute(ISP_CADDY_BIN, fs.readFileSync(ISP_CADDYFILE), profile,
+    (bin, args, { input }) => execFileSync(bin, args, { input, encoding: 'utf8', timeout: 15000 }));
+}
+NODE
+}
+
+verify_isp_dependencies() {
+  local runtime=$1 caddy=$2 mita=$3 help
+  "$SYSTEM_NODE" -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exit(major > 20 || (major === 20 && minor >= 10) ? 0 : 1);
+  ' || die "ISP Exit requires Node.js 20.10 or newer at $SYSTEM_NODE"
+  command -v nft >/dev/null && nft --version >/dev/null || die "Required nftables command 'nft' is unavailable"
+  help=$("$mita" help 2>&1) && grep -Fq 'replace config <' <<< "$help" ||
+    die "Mita must support 'replace config' (version 3.38.0 or newer)"
+  [[ -f "$DB_PATH" ]] && ( cd "$PANEL_DIR" && "$SYSTEM_NODE" -e 'require("better-sqlite3")' ) \
+    || die "Cannot read the panel database with the installed Node.js and better-sqlite3"
+
+  if ! ISP_SERVER="$runtime" ISP_STATE="$ISP_STATE" ISP_CADDY_BIN="$caddy" "$SYSTEM_NODE" <<'NODE'
+const fs = require('node:fs');
+const { execFileSync } = require('node:child_process');
+const { ISP_SERVER, ISP_STATE, ISP_CADDY_BIN } = process.env;
+const { readProfile, naiveUrl } = require(ISP_SERVER + '/ispExit');
+const { mitaUid, firewall, checkCaddyRoute } = require(ISP_SERVER + '/ispRuntime');
+const run = (bin, args, { input } = {}) => execFileSync(bin, args, {
+  input, encoding: 'utf8', timeout: 15000, stdio: ['pipe', 'pipe', 'pipe']
+}).trim();
+function checkPrivate(path, directory) {
+  let stat;
+  try { stat = fs.lstatSync(path); }
+  catch (err) { if (err.code === 'ENOENT') return; throw err; }
+  if (!(directory ? stat.isDirectory() : stat.isFile()) || stat.uid !== 0 || (stat.mode & 0o077))
+    throw new Error('Unsafe permissions: ' + path);
+}
+let stage = 'profile permissions and format';
+try {
+  checkPrivate(ISP_STATE, true);
+  for (const name of ['naive', 'mieru']) checkPrivate(ISP_STATE + '/' + name + '.json', false);
+  readProfile('naive');
+  const mieru = readProfile('mieru');
+  stage = 'dedicated Mita UID and nftables dry run';
+  const uid = mitaUid(run);
+  if (mieru.enabled) firewall(uid, run, true);
+  stage = 'Caddy loopback upstream';
+  const dummy = { localToken: '0'.repeat(48) };
+  const input = [
+    '{', '  admin off', '  auto_https off', '  order forward_proxy first', '}',
+    'http://127.0.0.1:12346 {', '  forward_proxy {', '    basic_auth fixture fixture',
+    '    upstream ' + naiveUrl(dummy), '  }', '}', ''
+  ].join('\n');
+  checkCaddyRoute(ISP_CADDY_BIN, input, dummy, run);
+  run(ISP_CADDY_BIN, ['validate', '--config', '-', '--adapter', 'caddyfile'], { input });
+} catch {
+  console.error('ISP preflight failed at ' + stage);
+  process.exitCode = 1;
+}
+NODE
+  then
+    die "ISP profile permissions, Mita UID/nftables or Caddy loopback support failed preflight"
+  fi
+}
+
+arm_isp_mieru() {
+  # The hook is idempotent and updates just the panel's table atomically.
+  "$SYSTEM_NODE" "$1/ispRuntime.js" guard mieru ||
+    die "Could not apply the Mieru ISP filter; services will not be restarted"
+}
+
+verify_loaded_isp_units() {
+  if ! ISP_SERVER="$PANEL_DIR/server" ISP_CADDY_BIN="$CADDY_BIN" ISP_CADDYFILE="$CADDY_FILE" \
+      ISP_CADDY_CANDIDATE="${1:-$CADDY_BIN}" "$SYSTEM_NODE" <<'NODE'
+const { execFileSync } = require('node:child_process');
+const { ISP_SERVER, ISP_CADDY_BIN, ISP_CADDYFILE, ISP_CADDY_CANDIDATE } = process.env;
+const { render } = require(ISP_SERVER + '/caddyTemplate');
+const { createRuntime } = require(ISP_SERVER + '/ispRuntime');
+const runtime = createRuntime({
+  caddyBin: ISP_CADDY_BIN,
+  caddyFile: ISP_CADDYFILE,
+  renderCaddy: profile => render({ domain: 'localhost', ispNaiveToken: profile.localToken }, [])
+}, (bin, args, { input, timeout = 5000 } = {}) => execFileSync(
+  bin === ISP_CADDY_BIN ? ISP_CADDY_CANDIDATE : bin, args, {
+    input, timeout, encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe']
+  }
+).trim());
+for (const name of ['naive', 'mieru']) {
+  try { runtime.preflight(name, { localToken: '0'.repeat(48) }); }
+  catch (err) {
+    console.error('ISP systemd preflight for ' + name + ': ' + (err.code || 'systemError'));
+    process.exitCode = 1;
+  }
+}
+NODE
+  then
+    systemctl show caddy-naive.service mita.service vpn-panel-isp@naive.service vpn-panel-isp@mieru.service \
+      -p FragmentPath -p DropInPaths >&2 || true
+    die "Effective systemd configuration conflicts with ISP Exit; see unit paths above"
+  fi
 }
 
 # ── v1.2.4: Rebuild Caddyfile directly from SQLite DB ────────────────────────
 # Bug 23/26/38/39: uses caddyTemplate.js (single source of truth) so directive
 # syntax and log-rotation settings are always consistent with install.sh.
 rebuild_caddyfile_direct() {
+  local candidate=${1:-$CADDY_BIN} stage rebuild_js
   log_step "Rebuilding Caddyfile from SQLite database"
-  [[ ! -f "$DB_PATH" ]] && { log_warn "DB not found at $DB_PATH — skipping Caddyfile rebuild"; return; }
-  [[ ! -f "$PANEL_CONFIG" ]] && { log_warn "Panel config not found — skipping Caddyfile rebuild"; return; }
-
-  mkdir -p "$CADDY_CONFIG_DIR" /var/log/caddy-naive /var/lib/caddy
-  # Bug 66: --repair must restore correct ownership on log and data dirs
-  # (root is wrong — caddy-naive.service runs as User=caddy)
-  id caddy &>/dev/null && chown caddy:caddy /var/log/caddy-naive /var/lib/caddy || true
-
-  # Bug 86: build the Caddyfile via a TEMP .js FILE rather than an inline
-  # `node -e "<huge double-quoted blob>"`.
-  #
-  # The previous inline form embedded the whole rebuild script inside a
-  # double-quoted bash string, so bash pre-processed it: `$DB_PATH` /
-  # `$PANEL_CONFIG` / `$CADDY_FILE` were string-substituted, and any stray `$`,
-  # backtick or `\` in the JS was at the mercy of bash quoting. On the live
-  # server this silently produced a node program that exited 0 *without* writing
-  # the new Caddyfile (the `[Caddyfile] rebuilt with N user(s)` line never
-  # appeared in --repair output), yet the subsequent `caddy validate` happily
-  # validated the STALE file → false "Caddyfile rebuilt ✓". Running the exact
-  # same logic from a real .js file (paths passed via process.env, no bash
-  # interpolation) wrote the correct Bug 83 Caddyfile immediately.
-  #
-  # Fix: write the script with a QUOTED heredoc (<<'NODE_EOF' — no expansion),
-  # pass every path through the environment, and `node "$rebuild_js"`. This
-  # removes all bash-quoting hazards and makes a real failure exit non-zero
-  # (caught below) instead of silently no-op'ing.
-  # Bug 86b: node resolves `require('better-sqlite3')` relative to the SCRIPT
-  # FILE's directory, not the cwd. A /tmp/*.js would look in /tmp/node_modules
-  # and fail (reintroducing the Bug 82 "Cannot find module" problem). Write the
-  # temp script INTO $PANEL_DIR so the panel's node_modules are on the lookup path.
-  local rebuild_js; rebuild_js=$(mktemp "${PANEL_DIR}/.rebuild-caddy.XXXXXX.js")
+  [[ -f "$DB_PATH" && -f "$PANEL_CONFIG" ]] || die "Caddy rebuild requires the panel database and config"
+  stage=$(mktemp "$CADDY_CONFIG_DIR/.Caddyfile.XXXXXX") || die "Could not stage $CADDY_FILE"
+  rebuild_js=$(mktemp "$PANEL_DIR/.rebuild-caddy.XXXXXX.js") || {
+    rm -f -- "$stage"
+    die "Could not stage the Caddy renderer in $PANEL_DIR"
+  }
   cat > "$rebuild_js" <<'NODE_EOF'
 const Database = require('better-sqlite3');
 const fs       = require('fs');
 
 const DB_PATH      = process.env.RB_DB_PATH;
 const PANEL_CONFIG = process.env.RB_PANEL_CONFIG;
-const CADDY_FILE   = process.env.RB_CADDY_FILE;
+const CADDY_FILE   = process.env.RB_CADDY_STAGE;
 const CADDY_CFGDIR = process.env.RB_CADDY_CFGDIR;
 const TEMPLATE_JS  = process.env.RB_TEMPLATE_JS;
 const FAKE_SITE    = process.env.RB_FAKE_SITE;
+const profile = require(process.env.RB_PROFILE_JS).readProfile('naive');
 
 const db  = new Database(DB_PATH, { readonly: true });
 const cfg = JSON.parse(fs.readFileSync(PANEL_CONFIG, 'utf8'));
@@ -670,273 +743,147 @@ let probeMode = (cfg.probeMode || '').trim().toLowerCase();
 if (!probeMode) probeMode = probeSecret ? 'secret' : 'bare';
 
 // Bug 26: use shared template for consistency with install.sh
-let content;
-if (fs.existsSync(TEMPLATE_JS)) {
-  const tpl = require(TEMPLATE_JS);
-  content = tpl.render({
-    adminEmail:  cfg.adminEmail  || '',
-    domain:      cfg.domain      || 'localhost',
-    naivePort:   cfg.naivePort   || 443,
-    fakeSiteDir: cfg.fakeSiteDir || FAKE_SITE,
-    fakeSiteUrl: cfg.fakeSiteUrl || '',
-    probeSecret,
-    probeMode,
-    logFile:     '/var/log/caddy-naive/access.log',
-    upstream:    (cfg.cascadeEnabled && cfg.cascadeNaiveUpstream) ? cfg.cascadeNaiveUpstream : '',
-    // v1.4.0: panel external-access subdomain block (TLS + basic_auth + webBasePath)
-    exposePanel:        !!cfg.exposePanel,
-    panelDomain:        cfg.panelDomain        || '',
-    panelBasicAuthUser: cfg.panelBasicAuthUser || '',
-    panelBasicAuthHash: cfg.panelBasicAuthHash || '',
-    webBasePath:        cfg.webBasePath        || '',
-    panelStubPage:      cfg.panelStubPage      || '/var/www/panel-stub/index.html',
-    panelPort:          cfg.panelPort          || 3000,
-    // v1.11.2 FIX: pass subBaseUrl so caddyTemplate.renderSubBlock() emits the
-    // subscription sub-domain block ( handle /sub/* + handle /api/federation/* ).
-    // Without it, update.sh / --repair rebuilt the Caddyfile WITHOUT the sub host
-    // even when config.json had subBaseUrl set → the sub domain had no TLS cert
-    // and /sub returned a TLS internal error until the panel next rebuilt at
-    // runtime. buildCaddyfile() in index.js already passed this; update.sh didn't.
-    subBaseUrl:         cfg.subBaseUrl          || ''
-  }, naiveUsers);
-} else {
-  // Fallback (template not available): emit correct Bug 83 syntax directly
-  const crypto = require('crypto');
-  let authLines;
-  if (naiveUsers.length > 0) {
-    authLines = naiveUsers.map(u => '    basic_auth ' + u.username + ' ' + u.password).join('\n');
-  } else {
-    const rnd = crypto.randomBytes(20).toString('hex');
-    authLines = '    basic_auth _placeholder_' + rnd.slice(0, 16) + ' _disabled_' + rnd.slice(16);
-  }
-  let probeLine;
-  if (probeMode === 'off') probeLine = '';
-  else if (probeMode === 'secret' && probeSecret) probeLine = '\n    probe_resistance ' + probeSecret;
-  else probeLine = '\n    probe_resistance';
-  // v1.4.0: panel external-access subdomain block (inline fallback)
-  let panelBlock = '';
-  {
-    const expose = !!cfg.exposePanel;
-    const pDom   = String(cfg.panelDomain || '').trim();
-    const baUser = String(cfg.panelBasicAuthUser || '').trim();
-    const baHash = String(cfg.panelBasicAuthHash || '').trim();
-    const stubF  = String(cfg.panelStubPage || '/var/www/panel-stub/index.html').trim();
-    const wbp    = String(cfg.webBasePath || '').trim().replace(/^\/+|\/+$/g, '').replace(/[^A-Za-z0-9._~-]/g, '');
-    const pPort  = parseInt(cfg.panelPort, 10) || 3000;
-    if (expose && pDom && wbp) {
-      const stubDir = stubF.replace(/\/[^/]*$/, '') || '/var/www/panel-stub';
-      let ba = '';
-      if (baUser && baHash) ba = '    basic_auth {\n      ' + baUser + ' ' + baHash + '\n    }\n';
-      panelBlock = '\n\n' + pDom + ' {\n  tls ' + (cfg.adminEmail || '') +
-        '\n\n  redir /' + wbp + ' /' + wbp + '/ 301' +
-        '\n\n  handle_path /' + wbp + '/* {\n' + ba + '    reverse_proxy 127.0.0.1:' + pPort +
-        '\n  }\n\n  handle {\n    root * ' + stubDir + '\n    file_server\n  }\n}\n';
-    }
-  }
-  // v1.11.2 FIX: subscription sub-domain block (inline fallback — mirrors
-  // caddyTemplate.renderSubBlock + the index.js inline fallback). Emitted only
-  // when subBaseUrl is configured. Without this, a --repair that fell back to
-  // the inline path (caddyTemplate.js missing) would drop the sub host, exactly
-  // like the missing tpl.render({subBaseUrl}) above → /sub TLS internal error.
-  let subBlock = '';
-  {
-    const subRaw  = String(cfg.subBaseUrl || '').trim();
-    const subHost = subRaw ? subRaw.replace(/^https?:\/\//i, '').replace(/\/.*$/, '').trim() : '';
-    if (subHost) {
-      const pPort = parseInt(cfg.panelPort, 10) || 3000;
-      subBlock = '\n\n' + subHost + ' {\n  tls ' + (cfg.adminEmail || '') +
-        '\n  handle /sub/* {\n    reverse_proxy 127.0.0.1:' + pPort + '\n  }' +
-        '\n  handle /api/federation/* {\n    reverse_proxy 127.0.0.1:' + pPort + '\n  }' +
-        '\n  handle {\n    respond "Not found" 404\n  }\n}\n';
-    }
-  }
-  content = [
-    '{',
-    '  order forward_proxy first',
-    '  servers {',
-    '    protocols h1 h2',
-    '  }',
-    '  email ' + (cfg.adminEmail || ''),
-    '  admin off',
-    // Global = runtime logger only (stderr/journald). Access logs are a
-    // per-site directive (below) — a global log block never writes per-request
-    // user_id / byte counters, so Naive traffic was always 0.0.
-    '  log {',
-    '    output stderr',
-    '    format console',
-    '    level ERROR',
-    '  }',
-    '}',
-    '',
-    ':80 {',
-    '  redir https://{host}{uri} permanent',
-    '}',
-    '',
-    // Bug 83: ':<port>, <domain>' listener + explicit tls + no route{} wrapper
-    ':' + (cfg.naivePort || 443) + ', ' + (cfg.domain || 'localhost') + ' {',
-    '  tls ' + (cfg.adminEmail || ''),
-    '',
-    // Traffic accounting: per-site ACCESS log → JSON line per request with
-    // request.user_id + byte counters parseCaddyTraffic() sums per user.
-    '  log {',
-    '    output file /var/log/caddy-naive/access.log {',
-    '      roll_size     50mb',
-    '      roll_keep_for 720h',
-    '    }',
-    '    format json',
-    '  }',
-    '',
-    '  forward_proxy {',
-    authLines,
-    '    hide_ip',
-    '    hide_via' + probeLine,
-    '  }',
-    '',
-    '  file_server {',
-    '    root ' + (cfg.fakeSiteDir || FAKE_SITE),
-    '  }',
-    '}'
-  ].join('\n') + panelBlock + subBlock;
-}
-
-const tmp = CADDY_FILE + '.new';
-fs.writeFileSync(tmp, content, { mode: 0o640 });
-fs.renameSync(tmp, CADDY_FILE);
-console.log('[Caddyfile] rebuilt with ' + naiveUsers.length + ' user(s) → ' + CADDY_FILE);
+const tpl = require(TEMPLATE_JS);
+const content = tpl.render({
+  adminEmail:  cfg.adminEmail  || '',
+  domain:      cfg.domain      || 'localhost',
+  naivePort:   cfg.naivePort   || 443,
+  fakeSiteDir: cfg.fakeSiteDir || FAKE_SITE,
+  fakeSiteUrl: cfg.fakeSiteUrl || '',
+  probeSecret,
+  probeMode,
+  logFile:     '/var/log/caddy-naive/access.log',
+  ispNaiveToken: profile.enabled ? profile.localToken : '',
+  upstream:    (cfg.cascadeEnabled && cfg.cascadeNaiveUpstream) ? cfg.cascadeNaiveUpstream : '',
+  // v1.4.0: panel external-access subdomain block (TLS + basic_auth + webBasePath)
+  exposePanel:        !!cfg.exposePanel,
+  panelDomain:        cfg.panelDomain        || '',
+  panelBasicAuthUser: cfg.panelBasicAuthUser || '',
+  panelBasicAuthHash: cfg.panelBasicAuthHash || '',
+  webBasePath:        cfg.webBasePath        || '',
+  panelStubPage:      cfg.panelStubPage      || '/var/www/panel-stub/index.html',
+  panelPort:          cfg.panelPort          || 3000,
+  // v1.11.2 FIX: pass subBaseUrl so caddyTemplate.renderSubBlock() emits the
+  // subscription sub-domain block ( handle /sub/* + handle /api/federation/* ).
+  // Without it, update.sh / --repair rebuilt the Caddyfile WITHOUT the sub host
+  // even when config.json had subBaseUrl set → the sub domain had no TLS cert
+  // and /sub returned a TLS internal error until the panel next rebuilt at
+  // runtime. buildCaddyfile() in index.js already passed this; update.sh didn't.
+  subBaseUrl:         cfg.subBaseUrl          || ''
+}, naiveUsers);
+fs.writeFileSync(CADDY_FILE, content);
 db.close();
 NODE_EOF
 
-  # Bug 82: run node from the panel dir so it can resolve better-sqlite3 and the
-  # other node_modules (they live under $PANEL_DIR, not the script's cwd).
-  if ! ( cd "$PANEL_DIR" && \
-         RB_DB_PATH="$DB_PATH" \
-         RB_PANEL_CONFIG="$PANEL_CONFIG" \
-         RB_CADDY_FILE="$CADDY_FILE" \
-         RB_CADDY_CFGDIR="$CADDY_CONFIG_DIR" \
-         RB_TEMPLATE_JS="${PANEL_DIR}/server/caddyTemplate.js" \
-         RB_FAKE_SITE="$FAKE_SITE_DIR" \
-         node "$rebuild_js" ); then
-    rm -f "$rebuild_js"
-    log_warn "Node Caddyfile rebuild failed — Caddyfile will be rebuilt on next panel operation"
-    return 1
+  if ! RB_DB_PATH="$DB_PATH" RB_PANEL_CONFIG="$PANEL_CONFIG" RB_CADDY_STAGE="$stage" \
+       RB_CADDY_CFGDIR="$CADDY_CONFIG_DIR" RB_TEMPLATE_JS="$PANEL_DIR/server/caddyTemplate.js" \
+       RB_PROFILE_JS="$PANEL_DIR/server/ispExit.js" RB_FAKE_SITE="$FAKE_SITE_DIR" \
+       "$SYSTEM_NODE" "$rebuild_js" 2>/dev/null; then
+    rm -f -- "$stage" "$rebuild_js"
+    die "Could not render the ISP-aware Caddyfile from $DB_PATH"
   fi
-  rm -f "$rebuild_js"
-
-  # Bug 39: validate after rebuild so --repair fails loudly if template is wrong
-  local caddy_bin; caddy_bin=$(jq -r '.caddyBin // "/usr/local/bin/caddy-naive"' "$PANEL_CONFIG" 2>/dev/null || echo '/usr/local/bin/caddy-naive')
-  if [[ -x "$caddy_bin" ]]; then
-    if "$caddy_bin" validate --config "$CADDY_FILE" --adapter caddyfile &>/dev/null; then
-      log_info "Caddyfile validated ✓"
-    else
-      log_error "Caddyfile validation FAILED after rebuild:"
-      "$caddy_bin" validate --config "$CADDY_FILE" --adapter caddyfile 2>&1 | head -20 || true
-      return 1
-    fi
+  rm -f -- "$rebuild_js"
+  # The candidate may contain proxy credentials. Keep validator output private.
+  if ! verify_caddy_route "$PANEL_DIR/server" "$candidate" "$stage" ||
+     ! "$candidate" validate --config "$stage" --adapter caddyfile >/dev/null 2>&1; then
+    rm -f -- "$stage"
+    die "Caddy rejected the staged configuration for $CADDY_FILE"
   fi
-  # Bug 79: ensure the caddy user can actually read the freshly-written file
+  if ! chown root:caddy "$stage" || ! chmod 640 "$stage" || ! mv -fT -- "$stage" "$CADDY_FILE"; then
+    rm -f -- "$stage"
+    die "Could not install validated Caddyfile at $CADDY_FILE"
+  fi
   fix_caddy_perms
-  log_info "Caddyfile rebuilt ✓"
+  log_info "Caddyfile validated and rebuilt"
 }
 
 # ── v1.2.3: Rebuild mita-state.json from SQLite DB ───────────────────────────
 rebuild_mita_state_direct() {
-  log_step "Rebuilding mita-state.json from database"
-  [[ ! -f "$DB_PATH" ]] && { log_warn "DB not found — skipping mita state rebuild"; return; }
+  local stage
+  log_step "Rebuilding Mita configuration from SQLite database"
+  [[ -f "$DB_PATH" ]] || die "Mita rebuild requires the panel database: $DB_PATH"
+  stage=$(mktemp "${MITA_STATE_FILE}.XXXXXX") || die "Could not stage $MITA_STATE_FILE"
+  if ! ( cd "$PANEL_DIR" && RB_DB_PATH="$DB_PATH" RB_PANEL_CONFIG="$PANEL_CONFIG" RB_MITA_STAGE="$stage" \
+         "$SYSTEM_NODE" ) 2>/dev/null <<'NODE'
+const Database = require('better-sqlite3');
+const fs       = require('fs');
+const { RB_DB_PATH, RB_PANEL_CONFIG, RB_MITA_STAGE } = process.env;
+const db       = new Database(RB_DB_PATH, { readonly: true });
+const cfg      = JSON.parse(fs.readFileSync(RB_PANEL_CONFIG, 'utf8'));
+const users    = db.prepare('SELECT username, password, protocols FROM users').all()
+  .filter(u => { try { return JSON.parse(u.protocols || '[\"naive\",\"mieru\"]').includes('mieru'); } catch { return true; } })
+  .map(u => ({ name: u.username, password: u.password || '' }));
 
-  # Bug 82: run node from the panel dir so better-sqlite3 resolves correctly.
-  # Bug 151: this script generates mita-state.json directly (the --repair path).
-  # Two defects produced a config with NO `users` section → mita FATAL
-  # "no user found" → restart loop:
-  #   1) the mieru filter used `JSON.parse(u.protocols || '[]')` — a user whose
-  #      `protocols` column is NULL/empty parsed to `[]`, so `.includes('mieru')`
-  #      was false and the user was DROPPED. index.js defaults to
-  #      `["naive","mieru"]` and `catch { return true }`, so the two generators
-  #      disagreed. We now MATCH index.js exactly so a repaired config keeps the
-  #      same users the running panel would write.
-  #   2) the whole node block was wrapped in `2>/dev/null` + `return 1`, so any
-  #      failure was silent and `--repair` happily moved on with a stale/empty
-  #      mita-state.json. We now surface errors (see the invocation below).
-  ( cd "$PANEL_DIR" && node -e "
-    const Database = require('better-sqlite3');
-    const fs       = require('fs');
-    const db       = new Database('$DB_PATH', { readonly: true });
-    const cfg      = JSON.parse(fs.readFileSync('$PANEL_CONFIG', 'utf8'));
-    const users    = db.prepare('SELECT username, password, protocols FROM users').all()
-      .filter(u => { try { return JSON.parse(u.protocols || '[\"naive\",\"mieru\"]').includes('mieru'); } catch { return true; } })
-      .map(u => ({ name: u.username, password: u.password || '' }));
+const portBindings = [];
+// Bug 69: mieruPortStart/End may be strings or undefined in old configs;
+// parseInt with fallback prevents an infinite loop (NaN comparisons are false)
+const portStart = parseInt(cfg.mieruPortStart, 10) || 2000;
+const portEnd   = parseInt(cfg.mieruPortEnd,   10) || 2010;
+for (let p = portStart; p <= portEnd; p++) {
+  portBindings.push({ port: p, protocol: 'TCP' });
+  if (cfg.udpEnabled) portBindings.push({ port: p, protocol: 'UDP' });
+}
 
-    const portBindings = [];
-    // Bug 69: mieruPortStart/End may be strings or undefined in old configs;
-    // parseInt with fallback prevents an infinite loop (NaN comparisons are false)
-    const portStart = parseInt(cfg.mieruPortStart, 10) || 2000;
-    const portEnd   = parseInt(cfg.mieruPortEnd,   10) || 2010;
-    for (let p = portStart; p <= portEnd; p++) {
-      portBindings.push({ port: p, protocol: 'TCP' });
-      if (cfg.udpEnabled) portBindings.push({ port: p, protocol: 'UDP' });
-    }
-
-    const state = { portBindings, users, loggingLevel: 'INFO', mtu: cfg.mtu || 1400 };
-    const pat = cfg.trafficPattern || 'NOOP';
-    if (pat !== 'NOOP') {
-      // BUG-156: emit the proto-correct trafficPattern. `seed` is an INT32 (NOT
-      // a boolean — the old 'seed: true' made 'mita apply config' fail with
-      // 'invalid value for int32 type: true' → empty server config → IDLE).
-      // `unlockAll` is the on/off boolean; tcpFragment/nonce are OBJECTS.
-      // Keep a stable numeric seed in cfg.trafficPatternSeed (mirrors index.js).
-      const crypto = require('crypto');
-      let seed = parseInt(cfg.trafficPatternSeed, 10);
-      if (!Number.isInteger(seed) || seed <= 0 || seed > 0x7fffffff) {
-        seed = (crypto.randomBytes(4).readUInt32BE(0) & 0x7fffffff) || 1;
-      }
-      const patMap = {
-        RANDOM_PADDING: {
-          seed, unlockAll: false,
-          tcpFragment: { enable: false, maxSleepMs: 0 },
-          nonce: { type: 'NONCE_TYPE_PRINTABLE', applyToAllUDPPacket: false, minLen: 4, maxLen: 8 }
-        },
-        RANDOM_PADDING_AGGRESSIVE: {
-          seed, unlockAll: true,
-          tcpFragment: { enable: true, maxSleepMs: 10 },
-          nonce: { type: 'NONCE_TYPE_PRINTABLE', applyToAllUDPPacket: true, minLen: 6, maxLen: 12 }
-        },
-        CUSTOM: (cfg.trafficPatternCustom && typeof cfg.trafficPatternCustom === 'object')
-          ? Object.assign({}, cfg.trafficPatternCustom, {
-              seed: Number.isInteger(parseInt((cfg.trafficPatternCustom||{}).seed,10))
-                ? parseInt(cfg.trafficPatternCustom.seed,10) : seed })
-          : { seed, unlockAll: true }
-      };
-      if (patMap[pat]) state.trafficPattern = patMap[pat];
-      // Persist the stable seed so subsequent regenerations don't churn it.
-      if (cfg.trafficPatternSeed !== seed) {
-        try {
-          cfg.trafficPatternSeed = seed;
-          fs.writeFileSync('$PANEL_CONFIG', JSON.stringify(cfg, null, 2), { mode: 0o600 });
-        } catch (_) {}
-      }
-    }
-
-    const egress = require('./server/ispExit').configuredMitaEgress(cfg);
-    if (Object.keys(egress).length) state.egress = egress;
-
-    const tmp = '$MITA_STATE_FILE' + '.new';
-    fs.writeFileSync(tmp, JSON.stringify(state, null, 2), { mode: 0o600 });
-    fs.renameSync(tmp, '$MITA_STATE_FILE');
-    console.log('[mita-state] wrote', users.length, 'user(s)');
-    db.close();
-  " ) || {
-    # Bug 151: do NOT swallow the error (was `2>/dev/null`). A failed rebuild
-    # must be visible so the operator knows mita-state.json may be stale.
-    log_warn "Node mita state rebuild FAILED — mita-state.json may be missing its users section"
-    return 1
+const state = { portBindings, users, loggingLevel: 'INFO', mtu: cfg.mtu || 1400 };
+const pat = cfg.trafficPattern || 'NOOP';
+if (pat !== 'NOOP') {
+  // BUG-156: emit the proto-correct trafficPattern. `seed` is an INT32 (NOT
+  // a boolean — the old 'seed: true' made 'mita apply config' fail with
+  // 'invalid value for int32 type: true' → empty server config → IDLE).
+  // `unlockAll` is the on/off boolean; tcpFragment/nonce are OBJECTS.
+  // Keep a stable numeric seed in cfg.trafficPatternSeed (mirrors index.js).
+  const crypto = require('crypto');
+  let seed = parseInt(cfg.trafficPatternSeed, 10);
+  if (!Number.isInteger(seed) || seed <= 0 || seed > 0x7fffffff) {
+    seed = (crypto.randomBytes(4).readUInt32BE(0) & 0x7fffffff) || 1;
   }
-  log_info "mita-state.json rebuilt ✓"
+  const patMap = {
+    RANDOM_PADDING: {
+      seed, unlockAll: false,
+      tcpFragment: { enable: false, maxSleepMs: 0 },
+      nonce: { type: 'NONCE_TYPE_PRINTABLE', applyToAllUDPPacket: false, minLen: 4, maxLen: 8 }
+    },
+    RANDOM_PADDING_AGGRESSIVE: {
+      seed, unlockAll: true,
+      tcpFragment: { enable: true, maxSleepMs: 10 },
+      nonce: { type: 'NONCE_TYPE_PRINTABLE', applyToAllUDPPacket: true, minLen: 6, maxLen: 12 }
+    },
+    CUSTOM: (cfg.trafficPatternCustom && typeof cfg.trafficPatternCustom === 'object')
+      ? Object.assign({}, cfg.trafficPatternCustom, {
+          seed: Number.isInteger(parseInt((cfg.trafficPatternCustom||{}).seed,10))
+            ? parseInt(cfg.trafficPatternCustom.seed,10) : seed })
+      : { seed, unlockAll: true }
+  };
+  if (patMap[pat]) state.trafficPattern = patMap[pat];
+  // Persist the stable seed so subsequent regenerations don't churn it.
+  if (cfg.trafficPatternSeed !== seed) {
+    try {
+      cfg.trafficPatternSeed = seed;
+      fs.writeFileSync(RB_PANEL_CONFIG, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    } catch (_) {}
+  }
+}
 
-  if node "$PANEL_DIR/server/mitaLifecycle.js" "$MITA_STATE_FILE"; then
-    log_info "Mita configuration replaced ✓"
-  else
-    log_warn "Mita configuration could not be applied — check: journalctl -u mita -n 50"
-    return 1
+const egress = require('./server/ispExit').configuredMitaEgress(cfg);
+if (Object.keys(egress).length) state.egress = egress;
+
+fs.writeFileSync(RB_MITA_STAGE, JSON.stringify(state, null, 2));
+console.log('[mita-state] wrote', users.length, 'user(s)');
+db.close();
+NODE
+  then
+    rm -f -- "$stage"
+    die "Could not rebuild the Mita configuration from $DB_PATH"
   fi
+  if ! "$SYSTEM_NODE" "$PANEL_DIR/server/mitaLifecycle.js" "$stage"; then
+    rm -f -- "$stage"
+    die "Mita could not apply the rebuilt configuration; the ISP filter was left in place"
+  fi
+  if ! mv -fT -- "$stage" "$MITA_STATE_FILE"; then
+    rm -f -- "$stage"
+    die "Could not save the applied Mita configuration to $MITA_STATE_FILE"
+  fi
+  log_info "Mita configuration replaced"
 }
 
 # ── v1.2.3: Ensure caddy-naive.service exists ────────────────────────────────
@@ -973,8 +920,7 @@ AmbientCapabilities=CAP_NET_BIND_SERVICE
 [Install]
 WantedBy=multi-user.target
 SVCCADDY
-    systemctl daemon-reload
-    systemctl enable caddy-naive 2>/dev/null || true
+    systemctl --no-reload enable caddy-naive 2>/dev/null || true
     log_info "caddy-naive.service created ✓"
   fi
 
@@ -998,8 +944,6 @@ SVCCADDY
     sed -i '/^AmbientCapabilities=CAP_NET_BIND_SERVICE/a IPAccounting=yes' \
       /etc/systemd/system/caddy-naive.service 2>/dev/null \
       || printf '\n[Service]\nIPAccounting=yes\n' >> /etc/systemd/system/caddy-naive.service
-    systemctl daemon-reload 2>/dev/null || true
-    systemctl restart caddy-naive 2>/dev/null || true
     log_info "IPAccounting=yes enabled ✓"
   fi
 }
@@ -1333,12 +1277,14 @@ fix_caddy_perms() {
   [[ -f "$CADDY_FILE" ]] && chmod 640 "$CADDY_FILE" 2>/dev/null || true
   # caddy also needs its data/log dirs owned correctly
   mkdir -p /var/log/caddy-naive /var/lib/caddy 2>/dev/null || true
-  chown -R caddy:caddy /var/log/caddy-naive /var/lib/caddy 2>/dev/null || true
+  chown -R caddy:caddy /var/log/caddy-naive 2>/dev/null || true
+  chown caddy:caddy /var/lib/caddy 2>/dev/null || true
   log_info "caddy-naive config permissions fixed (dir 750, files 640, owner root:caddy) ✓"
 }
 
 # ── v1.2.3: Update caddy-forwardproxy-naive (amd64 only) ─────────────────────
-update_caddy_naive() {
+stage_caddy_update() {
+  CADDY_CANDIDATE="$CADDY_BIN"
   log_step "Checking caddy-forwardproxy-naive update"
   detect_arch
 
@@ -1384,55 +1330,41 @@ update_caddy_naive() {
 
   $DRY_RUN && { log_dry "Would update caddy-naive to $remote_tag from $asset_url"; return; }
 
-  local tmp_dir; tmp_dir=$(mktemp -d)
-  log_info "Downloading: $asset_url"
-  wget -q --show-progress --connect-timeout 30 -O "$tmp_dir/caddy.tar.xz" "$asset_url" || \
-    { log_warn "Download failed — skipping Caddy update"; rm -rf "$tmp_dir"; return; }
+  local tmp_dir="$PANEL_SOURCE_TMP/caddy"
+  mkdir -p "$tmp_dir"
+  log_info "Downloading Caddy: $asset_url"
+  wget -q --show-progress --connect-timeout 30 -O "$tmp_dir/caddy.tar.xz" "$asset_url" ||
+    die "Could not download the candidate Caddy build"
+  tar -xJf "$tmp_dir/caddy.tar.xz" -C "$tmp_dir" 2>/dev/null ||
+    die "Could not extract the candidate Caddy build"
+  CADDY_CANDIDATE=$(find "$tmp_dir" -maxdepth 3 -type f \
+    \( -name caddy -o -name caddy-naive -o -name caddy-forwardproxy-naive \) -print -quit)
+  [[ -x "$CADDY_CANDIDATE" ]] || die "The candidate Caddy binary is missing or is not executable"
+}
 
-  cd "$tmp_dir"
-  tar -xJf caddy.tar.xz 2>/dev/null || tar -xf caddy.tar.xz 2>/dev/null || \
-    { log_warn "Extract failed — skipping"; rm -rf "$tmp_dir"; cd /; return; }
-
-  local caddy_found
-  caddy_found=$(find "$tmp_dir" -maxdepth 3 -type f \
-    \( -name "caddy" -o -name "caddy-naive" -o -name "caddy-forwardproxy-naive" \) \
-    ! -name "*.xz" ! -name "*.gz" ! -name "*.tar" | head -1)
-
-  if [[ -n "$caddy_found" ]]; then
-    systemctl stop caddy-naive 2>/dev/null || true
-    install -m 755 "$caddy_found" "$CADDY_BIN"
-    if command -v setcap &>/dev/null; then
-      setcap 'cap_net_bind_service=+ep' "$CADDY_BIN" 2>/dev/null || true
-    fi
-    # Bug 79b: fix config perms BEFORE starting, and clear any prior failure
-    # storm — otherwise a broken-perms install hits "Start request repeated too
-    # quickly" and never recovers even after the perms are fixed later.
-    fix_caddy_perms
-    systemctl reset-failed caddy-naive 2>/dev/null || true
-    systemctl start caddy-naive 2>/dev/null || true
-    log_info "caddy-naive updated to $remote_tag ✓"
-  else
-    log_warn "caddy binary not found in archive — skipping"
+install_caddy_update() {
+  [[ "$CADDY_CANDIDATE" != "$CADDY_BIN" ]] || return 0
+  local stage
+  stage=$(mktemp "$(dirname -- "$CADDY_BIN")/.caddy-naive.XXXXXX") || die "Could not stage the Caddy binary"
+  if ! install -m 755 "$CADDY_CANDIDATE" "$stage" || ! mv -fT -- "$stage" "$CADDY_BIN"; then
+    rm -f -- "$stage"
+    die "Could not replace Caddy at $CADDY_BIN"
   fi
-
-  rm -rf "$tmp_dir"; cd /
-
-  # Update version file
-  local new_ver; new_ver=$("$CADDY_BIN" version 2>/dev/null | head -1 || echo "$remote_tag")
+  if command -v setcap >/dev/null; then
+    setcap 'cap_net_bind_service=+ep' "$CADDY_BIN" 2>/dev/null || true
+  fi
+  local version
+  version=$("$CADDY_BIN" version 2>/dev/null | head -1)
   if [[ -f "$VERSION_FILE" ]]; then
-    sed -i "s|^caddy_version=.*|caddy_version=${new_ver}|" "$VERSION_FILE" 2>/dev/null || \
-      echo "caddy_version=${new_ver}" >> "$VERSION_FILE"
-  fi
-
-  # Remove legacy naive binary if still present
-  if [[ -f "$LEGACY_NAIVE_BIN" ]]; then
-    rm -f "$LEGACY_NAIVE_BIN"
-    log_info "Legacy naive binary removed ✓"
+    sed -i "s|^caddy_version=.*|caddy_version=${version}|" "$VERSION_FILE" 2>/dev/null ||
+      echo "caddy_version=${version}" >> "$VERSION_FILE"
   fi
 }
 
 # ── Update Mieru ──────────────────────────────────────────────────────────────
-update_mieru() {
+stage_mieru_update() {
+  MITA_CANDIDATE=mita
+  MITA_DEB=
   log_step "Checking Mieru update"
   detect_arch
 
@@ -1456,20 +1388,34 @@ update_mieru() {
     '.assets[] | select(.name | test("mita.*" + $arch + "\\.deb")) | .browser_download_url' | head -1)
   [[ -z "$asset_url" ]] && { log_warn "No Mieru .deb for $DEB_ARCH"; return; }
 
-  local deb; deb=$(mktemp /tmp/mieru-XXXXXX.deb)
-  wget -q -O "$deb" "$asset_url"
-  systemctl stop mita 2>/dev/null || true
-  dpkg -i "$deb" 2>/dev/null || apt-get install -f -y
-  rm -f "$deb"
-  systemctl start mita 2>/dev/null || true
-  log_info "Mieru updated to $remote_tag ✓"
+  MITA_DEB="$PANEL_SOURCE_TMP/mita.deb"
+  wget -q -O "$MITA_DEB" "$asset_url" || die "Could not download the candidate Mita package"
+  [[ $(dpkg-deb -f "$MITA_DEB" Package) == mita ]] || die "The downloaded package is not Mita"
+  dpkg-deb -x "$MITA_DEB" "$PANEL_SOURCE_TMP/mita" || die "Could not inspect the candidate Mita package"
+  MITA_CANDIDATE="$PANEL_SOURCE_TMP/mita/usr/bin/mita"
+  local unit
+  for unit in "$PANEL_SOURCE_TMP/mita"/{lib,usr/lib}/systemd/system/mita.service; do
+    [[ -f "$unit" ]] || continue
+    grep -Eq '^User=mita[[:space:]]*$' "$unit" &&
+      ! grep -Eq '^DynamicUser=(yes|true|on|1)[[:space:]]*$' "$unit" ||
+      die "Candidate package does not use a static mita user: $unit"
+  done
+}
+
+install_mieru_update() {
+  [[ -n "$MITA_DEB" ]] || return 0
+  # Package postinst starts mita.service. Keep the already-loaded guard in
+  # place during unpack and re-check effective settings before configuring.
+  dpkg --unpack "$MITA_DEB" || die "Could not unpack the Mita package"
+  systemctl daemon-reload || die "Could not reload systemd after unpacking Mita"
+  verify_loaded_isp_units
+  arm_isp_mieru "$PANEL_DIR/server"
+  dpkg --configure mita || die "Could not configure the Mita package; the ISP filter is still installed"
 }
 
 # ── Panel source ──────────────────────────────────────────────────────────────
 prepare_update_source() {
   PANEL_SOURCE_TMP="$(mktemp -d)"
-  trap 'rm -rf -- "$PANEL_SOURCE_TMP"' EXIT
-
   PANEL_SOURCE="$PANEL_SOURCE_TMP/checkout"
   if git clone --depth 1 --single-branch --branch "$REPO_BRANCH" "${REPO_URL}.git" "$PANEL_SOURCE"; then
     log_info "Fetched $REPO_URL ($REPO_BRANCH @ $(git -C "$PANEL_SOURCE" rev-parse HEAD))"
@@ -1483,8 +1429,11 @@ prepare_update_source() {
   fi
 
   local file
-  for file in VERSION panel/package.json panel/server/index.js panel/server/caddyTemplate.js panel/public/index.html install.sh update.sh uninstall.sh; do
-    [[ -f "$PANEL_SOURCE/$file" ]] || die "Incomplete source snapshot of $REPO_URL ($REPO_BRANCH): missing $file"
+  for file in VERSION install.sh update.sh uninstall.sh panel/package.json panel/public/index.html \
+      panel/server/index.js panel/server/caddyTemplate.js panel/server/mitaLifecycle.js \
+      panel/server/ispExit.js panel/server/ispRuntime.js panel/server/ispTunnel.js \
+      panel/deploy/isp-exit/unit-files.sh; do
+    [[ -f "$PANEL_SOURCE/$file" ]] || die "Snapshot of $REPO_URL ($REPO_BRANCH) cannot preserve ISP Exit: missing $file"
   done
   # Copying legacy scripts would send the next update to a different repo.
   for file in install.sh update.sh; do
@@ -1501,8 +1450,6 @@ prepare_update_source() {
 update_panel() {
   log_step "Updating web panel"
   $DRY_RUN && { log_dry "Would install VPN-Panel v$TARGET_VERSION from $REPO_URL ($REPO_BRANCH)"; return; }
-
-  pm2 stop panel-naive-mieru 2>/dev/null || true
 
   mkdir -p "$PANEL_DIR"
   # DB and config live outside PANEL_DIR. Deploy the exact snapshot whose
@@ -1536,14 +1483,11 @@ update_panel() {
     || ( cd "$PANEL_DIR" && npm install --production --silent ) \
     || log_warn "npm install reported a problem — continuing (deps may already be present)"
 
-  pm2 restart panel-naive-mieru --update-env 2>/dev/null \
-    || pm2 start "$PANEL_DIR/server/index.js" --name panel-naive-mieru --time
-
   # Bug 99: verify the new code actually landed by checking the version-agnostic
   # sentinel — the password generator endpoint added in this release. (The old
   # check hardcoded a v1.2.6 marker and would false-warn on every later build.)
   if grep -q "/api/password/generate" "$PANEL_DIR/server/index.js" 2>/dev/null; then
-    log_info "Panel code updated ✓ (new server/index.js landed)"
+    log_info "Panel code copied ✓"
   elif grep -q "downloadNote" "$PANEL_DIR/public/index.html" 2>/dev/null; then
     log_info "Panel updated ✓"
   else
@@ -1560,22 +1504,26 @@ smoke_test() {
 
   check_svc() {
     if systemctl is-active --quiet "$1"; then
-      echo -e "  ${GREEN}✓${NC} $1 active"; (( pass++ ))
+      echo -e "  ${GREEN}✓${NC} $1 active"; (( ++pass ))
     else
-      echo -e "  ${RED}✗${NC} $1 INACTIVE"; (( fail++ ))
+      echo -e "  ${RED}✗${NC} $1 INACTIVE"; (( ++fail ))
     fi
   }
 
   # v1.2.3: check caddy-naive (not legacy naive)
   check_svc caddy-naive
-  check_svc mita
+  if jq -e '.users == []' "$MITA_STATE_FILE" >/dev/null 2>&1; then
+    log_info "Mita has no users (idle)"
+  else
+    check_svc mita
+  fi
 
   # v1.8.0 (Hy2 Sub-stage C): Hy2 is OPTIONAL — only smoke-test it when the
   # operator has actually installed it (config + binary present). A box that
   # never enabled Hy2 must NOT be flagged as failing.
   if [[ -f /etc/hysteria/config.yaml && -x /usr/local/bin/hysteria ]]; then
     if systemctl is-active --quiet hysteria-server; then
-      echo -e "  ${GREEN}✓${NC} hysteria-server active (Hy2)"; (( pass++ ))
+      echo -e "  ${GREEN}✓${NC} hysteria-server active (Hy2)"; (( ++pass ))
     else
       echo -e "  ${YELLOW}⚠${NC}  hysteria-server INACTIVE (Hy2 installed) — journalctl -u hysteria-server -n 20"
     fi
@@ -1584,48 +1532,48 @@ smoke_test() {
   # caddy-naive version check
   if timeout 5 "$CADDY_BIN" version &>/dev/null 2>&1 || \
      timeout 5 "$CADDY_BIN" --version &>/dev/null 2>&1; then
-    echo -e "  ${GREEN}✓${NC} caddy-naive version OK"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} caddy-naive version OK"; (( ++pass ))
   else
-    echo -e "  ${RED}✗${NC} caddy-naive version FAILED"; (( fail++ ))
+    echo -e "  ${RED}✗${NC} caddy-naive version FAILED"; (( ++fail ))
   fi
 
   # Caddyfile present
   if [[ -f "$CADDY_FILE" ]]; then
-    echo -e "  ${GREEN}✓${NC} Caddyfile present"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} Caddyfile present"; (( ++pass ))
   else
-    echo -e "  ${RED}✗${NC} Caddyfile MISSING"; (( fail++ ))
+    echo -e "  ${RED}✗${NC} Caddyfile MISSING"; (( ++fail ))
   fi
 
   # Fake site present
   if [[ -f "${FAKE_SITE_DIR}/index.html" ]]; then
-    echo -e "  ${GREEN}✓${NC} fake-site/index.html present"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} fake-site/index.html present"; (( ++pass ))
   else
     echo -e "  ${YELLOW}⚠${NC}  fake-site/index.html missing (non-critical)"; 
   fi
 
   # Panel HTTP
   if curl -sf http://127.0.0.1:3000/ -o /dev/null 2>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} Panel HTTP :3000 OK"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} Panel HTTP :3000 OK"; (( ++pass ))
   else
-    echo -e "  ${YELLOW}⚠${NC}  Panel :3000 not responding"
+    echo -e "  ${RED}✗${NC} Panel :3000 not responding"; (( ++fail ))
   fi
 
   # mita status
   if mita status 2>/dev/null | grep -qi "running\|active"; then
-    echo -e "  ${GREEN}✓${NC} mita reports running"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} mita reports running"; (( ++pass ))
   else
     echo -e "  ${YELLOW}⚠${NC}  mita status unclear"
   fi
 
   # Bug 103: real outbound egress check (IPv4 always; IPv6 only if a route exists).
   if curl -4 -fsS --max-time 8 -o /dev/null https://www.google.com 2>/dev/null; then
-    echo -e "  ${GREEN}✓${NC} IPv4 outbound OK"; (( pass++ ))
+    echo -e "  ${GREEN}✓${NC} IPv4 outbound OK"; (( ++pass ))
   else
     echo -e "  ${YELLOW}⚠${NC}  IPv4 outbound check failed (firewall/DNS?)"
   fi
   if has_working_ipv6; then
     if curl -6 -fsS --max-time 8 -o /dev/null https://www.google.com 2>/dev/null; then
-      echo -e "  ${GREEN}✓${NC} IPv6 outbound OK"; (( pass++ ))
+      echo -e "  ${GREEN}✓${NC} IPv6 outbound OK"; (( ++pass ))
     else
       echo -e "  ${YELLOW}⚠${NC}  IPv6 advertised but unreachable — enforcing IPv4 preference"
       ensure_ipv4_preference
@@ -1826,16 +1774,10 @@ do_expose() {
   # Reload local vars so the banner/rebuild use the new values.
   WEB_BASE_PATH="$web_base_path"; PANEL_DOMAIN="$EXPOSE_DOMAIN"; PANEL_BA_USER="$ba_user"
 
-  # Regenerate Caddyfile (now includes the panel block) and restart caddy-naive.
-  rebuild_caddyfile_direct || log_warn "Caddyfile rebuild returned non-zero — check above"
-  fix_caddy_perms
-  systemctl reset-failed caddy-naive 2>/dev/null || true
-  if systemctl restart caddy-naive 2>/dev/null && \
-     [[ "$(systemctl is-active caddy-naive 2>/dev/null)" == "active" ]]; then
-    log_info "caddy-naive restarted ✓"
-  else
-    log_error "caddy-naive failed to start after expose — rolling back is recommended:"
-    journalctl -u caddy-naive -n 20 --no-pager 2>/dev/null || true
+  if [[ "${1:-}" != defer ]]; then
+    verify_caddy_access_change
+    rebuild_caddyfile_direct
+    restart_caddy_after_rebuild
   fi
   # The panel itself does not change (loopback only) — no pm2 restart needed.
 
@@ -1875,12 +1817,9 @@ do_ssh_only() {
     ufw delete allow 8080 2>/dev/null || true
   fi
 
-  # Regenerate Caddyfile WITHOUT the panel block and restart caddy.
-  rebuild_caddyfile_direct || log_warn "Caddyfile rebuild returned non-zero — check above"
-  fix_caddy_perms
-  systemctl reset-failed caddy-naive 2>/dev/null || true
-  systemctl restart caddy-naive 2>/dev/null && log_info "caddy-naive restarted ✓" || \
-    log_warn "caddy-naive restart failed — journalctl -u caddy-naive -n 20"
+  verify_caddy_access_change
+  rebuild_caddyfile_direct
+  restart_caddy_after_rebuild
 
   log_info "Panel now SSH-only (127.0.0.1:3000) ✓"
   local server_ip; server_ip=$(jq -r '.serverIp' "$PANEL_CONFIG")
@@ -1952,9 +1891,61 @@ do_enroll_hy2() {
 }
 
 # ── --repair mode ─────────────────────────────────────────────────────────────
+verify_caddy_access_change() {
+  local enabled
+  enabled=$(ISP_SERVER="$PANEL_DIR/server" "$SYSTEM_NODE" -e '
+    const { readProfile } = require(process.env.ISP_SERVER + "/ispExit");
+    process.stdout.write(readProfile("naive").enabled ? "yes" : "no");
+  ' 2>/dev/null) || die "Cannot read the Naive ISP profile"
+  if [[ "$enabled" == yes ]]; then
+    verify_loaded_isp_units
+  fi
+}
+
+restart_caddy_after_rebuild() {
+  systemctl reset-failed caddy-naive 2>/dev/null || true
+  systemctl restart caddy-naive && systemctl is-active --quiet caddy-naive ||
+    die "Caddy could not start with the validated configuration (journalctl -u caddy-naive -n 50)"
+}
+
+pause_panel() {
+  # Keep profile settings stable while replacing the bridge and rebuilding.
+  if ! pm2 stop panel-naive-mieru >/dev/null 2>&1; then
+    local pids
+    pids=$(pm2 pid panel-naive-mieru 2>/dev/null) || die "Cannot confirm the panel is stopped"
+    if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' <<< "$pids"; then
+      die "Cannot stop the panel before applying ISP-aware configurations"
+    fi
+  fi
+  PANEL_PAUSED=true
+}
+
+resume_panel() {
+  pm2 restart panel-naive-mieru --update-env 2>/dev/null ||
+    pm2 start "$PANEL_DIR/server/index.js" --name panel-naive-mieru --time ||
+    die "Cannot restart the web panel"
+  PANEL_PAUSED=false
+}
+
+finish_maintenance() {
+  local status=$1
+  if [[ "${PANEL_PAUSED:-false}" == true ]]; then
+    log_warn "Maintenance stopped after pausing the web panel; attempting to restart it"
+    pm2 restart panel-naive-mieru --update-env 2>/dev/null ||
+      log_warn "Could not resume the web panel; see pm2 logs panel-naive-mieru"
+  fi
+  if [[ -n "${PANEL_SOURCE_TMP:-}" ]]; then rm -rf -- "$PANEL_SOURCE_TMP"; fi
+  return "$status"
+}
+
+restart_isp_bridges() {
+  systemctl restart vpn-panel-isp@naive.service vpn-panel-isp@mieru.service ||
+    die "Could not restart the ISP bridges; routing protections were left in place"
+}
+
 # Rebuild Caddyfile + mita config from SQLite DB; no data loss.
-# v1.2.3: Calls /api/services/rebuild-all (falls back to direct DB rebuild).
 do_repair() {
+  trap 'finish_maintenance "$?"' EXIT
   log_step "Repair mode — rebuilding configs from SQLite database"
 
   # BUG-155: make --repair reliable as a one-liner. With `-y` we never prompt.
@@ -1972,9 +1963,19 @@ do_repair() {
     fi
   fi
 
-  $DRY_RUN && { log_dry "Would rebuild all configs from $DB_PATH"; return; }
+  load_isp_unit_helpers "$ISP_DEPLOY"
+  isp_plan_unit_files "$ISP_DEPLOY" "$ISP_DEPLOY" "$SYSTEMD_UNIT_DIR"
+  verify_isp_dependencies "$PANEL_DIR/server" "$CADDY_BIN" mita
+  $DRY_RUN && { log_dry "Would repair ISP units and rebuild both configs from $DB_PATH"; return; }
 
   auto_backup >/dev/null
+  arm_isp_mieru "$PANEL_DIR/server"
+  ensure_caddy_service
+  isp_install_unit_files
+  systemctl daemon-reload || die "Could not reload systemd with the repaired ISP units"
+  verify_loaded_isp_units
+  pause_panel
+  arm_isp_mieru "$PANEL_DIR/server"
 
   # Bug 81: migrate config (set probeMode='bare' for pre-Bug 81 installs) so the
   # rebuilt Caddyfile matches the reference server's bare probe_resistance.
@@ -1994,39 +1995,11 @@ FAKEHTML
     log_info "Fake site recreated ✓"
   fi
 
-  # Step 2: ensure caddy-naive.service exists
-  ensure_caddy_service
-
-  # Step 3: rebuild Caddyfile + mita state from DB
-  # Bug 84: ALWAYS rebuild directly from the on-disk caddyTemplate.js (the single
-  # source of truth that --update freshly copied into $PANEL_DIR). Previously
-  # --repair POSTed to /api/services/rebuild-all FIRST, which is rendered by the
-  # *running* PM2 panel process. If that process had not reloaded the new
-  # index.js yet (e.g. update_panel copied the files but the panel was still
-  # serving old in-memory code), the API regenerated the STALE Caddyfile format
-  # (route{} wrapper, domain-only listener) even though the on-disk template was
-  # already the new Bug 83 layout — and the direct fallback never ran because the
-  # API "succeeded". Going direct guarantees the rebuilt Caddyfile reflects the
-  # template on disk, independent of whatever code the panel happens to be running.
   rebuild_caddyfile_direct
+  restart_isp_bridges
   rebuild_mita_state_direct
+  restart_caddy_after_rebuild
 
-  # Step 4: reload/restart Caddy
-  systemctl daemon-reload
-  # Bug 79: make sure the caddy user can read its config before (re)starting
-  fix_caddy_perms
-  # Bug 91: a graceful `reload` silently keeps the OLD in-memory config when the
-  # new config can't be read (e.g. a permission error) — validate/status/logs all
-  # look healthy while the cascade is NOT actually loaded. Always do a full
-  # restart and verify is-active so a real failure surfaces.
-  systemctl reset-failed caddy-naive 2>/dev/null || true
-  systemctl restart caddy-naive 2>/dev/null || true
-  if [[ "$(systemctl is-active caddy-naive 2>/dev/null)" == "active" ]]; then
-    log_info "caddy-naive restarted ✓"
-  else
-    log_warn "caddy-naive restart failed — journalctl -u caddy-naive -n 20:"
-    journalctl -u caddy-naive -n 20 --no-pager 2>/dev/null || true
-  fi
   # v1.8.0 (Hy2 Sub-stage C): if Hy2 is installed, restart it too. The panel
   # rewrites /etc/hysteria/config.yaml's userpass map from the SQLite pool on its
   # next applyAllConfigs(), so a repair keeps Hy2 users in sync (no data loss).
@@ -2047,12 +2020,12 @@ FAKEHTML
   fi
   sync_config_version
 
-  pm2 restart panel-naive-mieru 2>/dev/null || true
+  resume_panel
 
   # Bug 103: repair must also fix a missing-IPv6 black hole.
   ensure_ipv4_preference
 
-  smoke_test || log_warn "Some smoke tests failed — check above"
+  smoke_test || die "Repair smoke checks failed"
   log_info "Repair complete ✓"
 }
 
@@ -2088,13 +2061,13 @@ maybe_prompt_external_access() {
   PANEL_BA_USER="${_bu:-admin}"
   read -rsp "Пароль basic auth (Enter — сгенерировать): " _bp; echo ""
   [[ -n "$_bp" ]] && PANEL_BA_PASS_FLAG="$_bp"
-  # Hand off to the shared expose flow (it generates webBasePath, hashes the
-  # password, persists config, rebuilds the Caddyfile, restarts, prints creds).
-  do_expose
+  # Save the exposure settings; the update rebuilds Caddyfile and restarts Caddy below.
+  do_expose defer
 }
 
 # ── Main update flow ──────────────────────────────────────────────────────────
 do_update() {
+  trap 'finish_maintenance "$?"' EXIT
   detect_arch
 
   prepare_update_source
@@ -2130,65 +2103,38 @@ do_update() {
     [[ "${confirm^^}" == "N" ]] && { log_info "Aborted."; exit 0; }
   fi
 
-  auto_backup >/dev/null
+  local incoming="$PANEL_SOURCE/panel/deploy/isp-exit" runtime="$PANEL_SOURCE/panel/server"
+  load_isp_unit_helpers "$incoming"
+  isp_plan_unit_files "$incoming" "$ISP_DEPLOY" "$SYSTEMD_UNIT_DIR"
+  stage_caddy_update
+  stage_mieru_update
+  verify_isp_dependencies "$runtime" "$CADDY_CANDIDATE" "$MITA_CANDIDATE"
+  $DRY_RUN && { log_dry "Would update the panel and its ISP units from the selected snapshot"; return; }
 
-  # Bug 81: migrate config (set probeMode='bare' for pre-Bug 81 installs).
-  # v1.4.0: also adds external-access fields (SSH-only default) and closes any
-  # legacy bare 8080 port without breaking access.
+  auto_backup >/dev/null
+  arm_isp_mieru "$runtime"
+  ensure_caddy_service
+  isp_install_unit_files
+  update_panel
+  systemctl daemon-reload || die "Could not reload systemd with the updated ISP units"
+  verify_loaded_isp_units "$CADDY_CANDIDATE"
+  pause_panel
+  arm_isp_mieru "$PANEL_DIR/server"
+
   migrate_config
   migrate_close_legacy_8080
-
-  # v1.4.0: external-access decision on update.
-  #   • already exposed → keep mode, regenerate block from template, ask nothing.
-  #   • SSH-only + interactive → ask ONCE (default N → stays local).
-  #   • SSH-only + -y (non-interactive) → keep current mode (safe default).
   maybe_prompt_external_access
+  rebuild_caddyfile_direct "$CADDY_CANDIDATE"
+  install_caddy_update
+  restart_isp_bridges
+  install_mieru_update
+  rebuild_mita_state_direct
+  restart_caddy_after_rebuild
 
-  # Update components
-  update_caddy_naive     # replaces update_naiveproxy() from v1.2.x
-  update_mieru
-  update_panel
-
-  # Ensure service is present and legacy naive is gone
-  ensure_caddy_service
-
-  # BUG-162 (CRITICAL migration): v1.5.1 brought WARP up with a blanket default
-  #   route (AllowedIPs 0.0.0.0/0 + Table=auto) AND `systemctl enable`d the unit.
-  #   That tunnelled SSH/panel and re-downed the box on every reboot. Recover any
-  #   such box: disable autostart + tear down the old broken tunnel/routes so the
-  #   operator regains native access. The new (safe) WARP is only re-enabled when
-  #   the operator explicitly toggles it again in the panel.
   migrate_warp_safety
-
-  # BUG-172 migration: refresh the cascade watchdog (full-chain probe + nightly
-  # redsocks recycle) on any box that currently has the Mieru cascade enabled.
   migrate_cascade_watchdog
-
-  # v1.8.0 (Hy2 Sub-stage C): restart Hy2 if installed, else hint how to add it.
-  # Runs BEFORE the dry-run gate returns so --dry-run reports the intended action.
   migrate_hy2
-
-  # v1.8.2: opt-in — enroll ALL existing users into Hy2 (HY2_ENROLL_ALL=1).
-  # No-op unless the operator explicitly sets the env var. Also honours --dry-run.
   migrate_hy2_enroll_all
-
-  $DRY_RUN && { log_info "[DRY-RUN] No changes were made."; return; }
-
-  # Bug 80/81: regenerate the Caddyfile from the (now-migrated) config + DB so the
-  # new `servers { protocols h1 h2 }` block and probeMode take effect on update.
-  # Older `do_update` only restarted caddy without re-rendering the config, so the
-  # stale Caddyfile kept the old probe_resistance secret and lacked the protocols
-  # block. rebuild_caddyfile_direct uses caddyTemplate.js (single source of truth).
-  rebuild_caddyfile_direct || log_warn "Caddyfile rebuild returned non-zero — check above"
-
-  # Bug 79: fix caddy-naive config permissions and (re)start it. Older installs
-  # left the Caddyfile owned root:root (group caddy couldn't read it), so
-  # caddy-naive failed with "Caddyfile: permission denied". Fix perms, clear any
-  # failure storm (reset-failed), then restart so the fix actually takes hold.
-  fix_caddy_perms
-  systemctl reset-failed caddy-naive 2>/dev/null || true
-  systemctl restart caddy-naive 2>/dev/null && log_info "caddy-naive restarted ✓" || \
-    log_warn "caddy-naive restart failed — journalctl -u caddy-naive -n 20"
 
   # Update version file
   if [[ -f "$VERSION_FILE" ]]; then
@@ -2217,8 +2163,9 @@ do_update() {
   # mieru/mita stop black-holing AAAA traffic (google/youtube via the tunnel).
   ensure_ipv4_preference
 
-  smoke_test && log_info "Update completed successfully ✓" || \
-    log_warn "Update completed with warnings — check services"
+  resume_panel
+  smoke_test || die "Update smoke checks failed"
+  log_info "Update completed successfully ✓"
 }
 
 # ── Entry point ───────────────────────────────────────────────────────────────

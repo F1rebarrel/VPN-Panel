@@ -4,7 +4,6 @@
 # Removes all panel components, services, configs, and data.
 #
 # v1.2.3: Full cleanup for caddy-forwardproxy-naive migration.
-# v1.2.5: Also removes /var/lib/caddy (ACME cert storage, Bug 43).
 # v1.2.6: Cascade/relay cleanup (mieru-client, redsocks, iptables, watchdog).
 # ==============================================================================
 set -euo pipefail
@@ -16,6 +15,78 @@ log_info()  { echo -e "${GREEN}[INFO]${NC}  $*"; }
 log_warn()  { echo -e "${YELLOW}[WARN]${NC}  $*"; }
 log_step()  { echo -e "\n${CYAN}${BOLD}▶ $*${NC}"; }
 die()       { echo -e "${RED}[ERROR]${NC} $*" >&2; exit 1; }
+
+PANEL_DIR=/opt/panel-naive-mieru
+SYSTEMD_UNIT_DIR=/etc/systemd/system
+ISP_DEPLOY="$PANEL_DIR/deploy/isp-exit"
+ISP_PROFILES=/etc/rixxx-panel/isp-profiles
+ISP_RUNTIME=/run/vpn-panel-isp
+ISP_TABLE=vpn_panel_isp_mieru
+
+stop_panel_unit() {
+  local unit=$1 load state pid enabled
+  if ! load=$(systemctl show "$unit" -p LoadState --value) && [[ "$load" != not-found ]]; then
+    die "Cannot check the systemd unit: $unit"
+  fi
+  [[ "$load" != not-found ]] || return 0
+  systemctl stop "$unit" || die "Could not stop $unit; firewall and ISP files were left in place"
+  state=$(systemctl show "$unit" -p ActiveState --value) || die "Cannot confirm $unit is stopped"
+  pid=$(systemctl show "$unit" -p MainPID --value) || die "Cannot confirm $unit has no running process"
+  [[ ( "$state" == inactive || "$state" == failed ) && "$pid" == 0 ]] ||
+    die "$unit is still running; firewall and ISP files were left in place"
+  enabled=$(systemctl is-enabled "$unit" 2>/dev/null) || true
+  case "$enabled" in
+    enabled*|linked*|alias) systemctl disable "$unit" || die "Could not disable $unit" ;;
+  esac
+}
+
+remove_isp_files() {
+  local installed="$ISP_DEPLOY" checkout file service entry
+  checkout=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)/panel/deploy/isp-exit
+  if [[ -r "$installed/unit-files.sh" ]]; then
+    source "$installed/unit-files.sh"
+  elif [[ -r "$checkout/unit-files.sh" ]]; then
+    source "$checkout/unit-files.sh"
+  fi
+  for file in vpn-panel-isp@.service caddy-naive.conf mita.conf; do
+    if [[ "$file" == *.conf ]]; then
+      service=${file%.conf}
+      set -- "$SYSTEMD_UNIT_DIR/$service.service.d/"*.conf
+    else
+      set -- "$SYSTEMD_UNIT_DIR/$file"
+    fi
+    for entry in "$@"; do
+      [[ -e "$entry" || -L "$entry" ]] || continue
+      # cmp also works on installations predating the shared helper.
+      if cmp -s -- "$entry" "$installed/$file" || cmp -s -- "$entry" "$checkout/$file" ||
+         { declare -F isp_unit_matches >/dev/null &&
+           { isp_unit_matches "$entry" "$installed/$file" || isp_unit_matches "$entry" "$checkout/$file"; }; }; then
+        rm -f -- "$entry" || die "Could not remove ISP unit file: $entry"
+      elif [[ "$entry" == */"$file" ]] || grep -Eq 'vpn-panel-isp@|ispRuntime\.js' "$entry" 2>/dev/null; then
+        log_warn "Kept an unrecognized ISP-related systemd file: $entry"
+      fi
+    done
+    [[ "$file" != *.conf ]] || rmdir "$SYSTEMD_UNIT_DIR/$service.service.d" 2>/dev/null || true
+  done
+  rm -rf -- "$ISP_PROFILES" "$ISP_RUNTIME"
+}
+
+remove_isp_filter() {
+  local tables
+  if command -v nft >/dev/null; then
+    tables=$(nft list tables) || die "Cannot inspect nftables; ISP files were left in place"
+    if grep -Fxq "table inet $ISP_TABLE" <<< "$tables"; then
+      if ! nft delete table inet "$ISP_TABLE"; then
+        tables=$(nft list tables) || die "Could not confirm removal of inet $ISP_TABLE"
+        if grep -Fxq "table inet $ISP_TABLE" <<< "$tables"; then
+          die "Could not remove inet $ISP_TABLE; ISP files were left in place"
+        fi
+      fi
+    fi
+  elif [[ -e "$ISP_PROFILES" || -e "$ISP_RUNTIME" || -e "$SYSTEMD_UNIT_DIR/vpn-panel-isp@.service" ]]; then
+    die "nft is required to verify removal of inet $ISP_TABLE; ISP files were left in place"
+  fi
+}
 
 [[ $EUID -ne 0 ]] && die "Run as root (sudo bash uninstall.sh)"
 
@@ -32,19 +103,25 @@ read -rp "Type 'yes' to confirm uninstall: " CONFIRM
 # ── Stop and disable services ─────────────────────────────────────────────────
 log_step "Stopping and disabling services"
 
-# PM2 panel process
-pm2 stop   panel-naive-mieru 2>/dev/null || true
-pm2 delete panel-naive-mieru 2>/dev/null || true
-pm2 save   2>/dev/null || true
+if command -v pm2 >/dev/null; then
+  pm2 delete panel-naive-mieru 2>/dev/null || true
+  panel_pids=$(pm2 pid panel-naive-mieru 2>/dev/null) || die "Cannot confirm the panel process is stopped"
+  if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' <<< "$panel_pids"; then
+    die "The web panel is still running; firewall and ISP files were left in place"
+  fi
+  pm2 save --force >/dev/null 2>&1 || die "Could not save the PM2 process list"
+fi
 log_info "PM2 panel process removed ✓"
 
-# v1.2.3 primary: caddy-naive.service
-if systemctl is-active caddy-naive &>/dev/null 2>&1 || \
-   systemctl is-enabled caddy-naive &>/dev/null 2>&1; then
-  systemctl stop    caddy-naive 2>/dev/null || true
-  systemctl disable caddy-naive 2>/dev/null || true
-  log_info "caddy-naive.service stopped and disabled ✓"
-fi
+stop_panel_unit caddy-naive.service
+stop_panel_unit mita.service
+stop_panel_unit vpn-panel-isp@naive.service
+stop_panel_unit vpn-panel-isp@mieru.service
+
+log_step "Removing ISP Exit"
+remove_isp_filter
+remove_isp_files
+systemctl daemon-reload || die "Could not reload systemd after ISP cleanup"
 
 # Legacy v1.2.x: naive.service
 if systemctl is-active naive &>/dev/null 2>&1 || \
@@ -54,56 +131,73 @@ if systemctl is-active naive &>/dev/null 2>&1 || \
   log_info "naive.service (legacy) stopped and disabled ✓"
 fi
 
-# mita: stop but keep mita package installed (user choice below)
-systemctl stop mita 2>/dev/null || true
-log_info "mita stopped ✓"
+# ── Existing cascade relay cleanup (only if this installation owns it) ───────
+RELAY_OWNED=false
+RELAY_SHARED=false
+if grep -Fq '/var/lib/rixxx-panel/mieru-client-config.json' /etc/systemd/system/mieru.service 2>/dev/null ||
+   [[ -f /var/lib/rixxx-panel/mieru-client-config.json ]]; then
+  RELAY_OWNED=true
+  log_step "Removing panel cascade (relay) artifacts"
+  # 1) iptables REDSOCKS chain + OUTPUT owner-match jump (mita uid).
+  MITA_UID="$(id -u mita 2>/dev/null || true)"
+  if [[ -n "$MITA_UID" ]]; then
+    while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner "$MITA_UID" -j REDSOCKS 2>/dev/null; do
+      iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner "$MITA_UID" -j REDSOCKS 2>/dev/null || break
+    done
+  fi
+  if rules=$(iptables -t nat -S 2>/dev/null); then
+    if grep -Eq ' -(j|g) REDSOCKS([[:space:]]|$)' <<< "$rules"; then
+      RELAY_SHARED=true
+      log_warn "Kept the REDSOCKS chain and service because other firewall rules still reference them"
+    else
+      iptables -t nat -F REDSOCKS 2>/dev/null || true
+      iptables -t nat -X REDSOCKS 2>/dev/null || true
+    fi
+  else
+    RELAY_SHARED=true
+    log_warn "Could not verify iptables REDSOCKS ownership; the chain and service were kept"
+  fi
+  command -v netfilter-persistent &>/dev/null && netfilter-persistent save 2>/dev/null || true
 
-# ── v1.2.6: Cascade (Variant B) cleanup ───────────────────────────────────────
-# Mirror `cascade_mieru.sh teardown` so an uninstall leaves no relay artifacts:
-# mieru-client service, redsocks, iptables REDSOCKS chain, watchdog, cron, drop-in.
-log_step "Removing cascade (relay) artifacts"
+  # 2) mieru-client relay service.
+  systemctl stop    mieru 2>/dev/null || true
+  systemctl disable mieru 2>/dev/null || true
+  rm -f /etc/systemd/system/mieru.service
 
-# 1) iptables REDSOCKS chain + OUTPUT owner-match jump (mita uid).
-MITA_UID="$(id -u mita 2>/dev/null || true)"
-if [[ -n "$MITA_UID" ]]; then
-  while iptables -t nat -C OUTPUT -p tcp -m owner --uid-owner "$MITA_UID" -j REDSOCKS 2>/dev/null; do
-    iptables -t nat -D OUTPUT -p tcp -m owner --uid-owner "$MITA_UID" -j REDSOCKS 2>/dev/null || break
-  done
+  # 3) redsocks service + drop-in.
+  if ! $RELAY_SHARED; then
+    systemctl stop    redsocks 2>/dev/null || true
+    systemctl disable redsocks 2>/dev/null || true
+    rm -f /etc/redsocks.conf
+  fi
+  rm -f /etc/systemd/system/redsocks.service.d/cascade.conf
+  rmdir /etc/systemd/system/redsocks.service.d 2>/dev/null || true
+
+  # 4) Watchdog + cron.
+  rm -f /usr/local/bin/mieru-watchdog.sh
+  rm -f /etc/cron.d/mieru-cascade-watchdog
+
+  # 5) Cascade state + client config (contains exit credentials → shred).
+  [[ -f /var/lib/rixxx-panel/mieru-client-config.json ]] && \
+    { shred -u /var/lib/rixxx-panel/mieru-client-config.json 2>/dev/null || \
+      rm -f /var/lib/rixxx-panel/mieru-client-config.json; }
+  rm -f /var/lib/rixxx-panel/cascade-mieru.state
+  log_info "Panel cascade artifacts cleaned up"
 fi
-iptables -t nat -F REDSOCKS 2>/dev/null || true
-iptables -t nat -X REDSOCKS 2>/dev/null || true
-command -v netfilter-persistent &>/dev/null && netfilter-persistent save 2>/dev/null || true
-
-# 2) mieru-client relay service.
-systemctl stop    mieru 2>/dev/null || true
-systemctl disable mieru 2>/dev/null || true
-rm -f /etc/systemd/system/mieru.service
-
-# 3) redsocks service + drop-in.
-systemctl stop    redsocks 2>/dev/null || true
-systemctl disable redsocks 2>/dev/null || true
-rm -f /etc/systemd/system/redsocks.service.d/cascade.conf
-rmdir /etc/systemd/system/redsocks.service.d 2>/dev/null || true
-rm -f /etc/redsocks.conf
-
-# 4) Watchdog + cron.
-rm -f /usr/local/bin/mieru-watchdog.sh
-rm -f /etc/cron.d/mieru-cascade-watchdog
-
-# 5) Cascade state + client config (contains exit credentials → shred).
-[[ -f /var/lib/rixxx-panel/mieru-client-config.json ]] && \
-  { shred -u /var/lib/rixxx-panel/mieru-client-config.json 2>/dev/null || \
-    rm -f /var/lib/rixxx-panel/mieru-client-config.json; }
-rm -f /var/lib/rixxx-panel/cascade-mieru.state
-
-systemctl daemon-reload
-log_info "Cascade artifacts removed ✓"
 
 # ── Remove systemd unit files ─────────────────────────────────────────────────
 log_step "Removing systemd unit files"
 rm -f /etc/systemd/system/caddy-naive.service   # v1.2.3
 rm -f /etc/systemd/system/naive.service         # v1.2.x legacy
-# Note: mita.service is managed by its .deb package — not removed here
+# Remove only known installer-generated fallback units; leave package/admin units.
+if [[ -f "$SYSTEMD_UNIT_DIR/mita.service" && ! -L "$SYSTEMD_UNIT_DIR/mita.service" ]]; then
+  hash=$(sha256sum "$SYSTEMD_UNIT_DIR/mita.service") || die "Cannot identify the local mita.service"
+  case "${hash%% *}" in
+    e7eb064e814bc0fd758628b62a86fcade82fa605c39fd3c58b76acc8f2b3e65f|\
+    058870c0130b48785d218bd554ab6ec273497b18133a5af4cce47ee6e74a87a9)
+      rm -f -- "$SYSTEMD_UNIT_DIR/mita.service" ;;
+  esac
+fi
 systemctl daemon-reload
 log_info "Systemd units removed ✓"
 
@@ -146,6 +240,7 @@ if [[ -d /var/www/fake-site ]]; then
 else
   log_info "Fake site directory not found (skipped)"
 fi
+rm -rf /var/www/panel-stub
 
 # ── Remove panel directory ────────────────────────────────────────────────────
 log_step "Removing panel files"
@@ -163,8 +258,6 @@ if [[ -f /var/lib/rixxx-panel/db.sqlite ]]; then
   log_info "SQLite database securely removed ✓"
 fi
 rm -rf /var/lib/rixxx-panel
-# Bug 43 / v1.2.5: /var/lib/caddy stores ACME TLS certificates — remove on uninstall
-rm -rf /var/lib/caddy 2>/dev/null || true
 log_info "Runtime data removed ✓"
 
 # ── Remove logs ───────────────────────────────────────────────────────────────
@@ -193,16 +286,19 @@ echo ""
 read -rp "Remove UFW rules added by the panel? [y/N]: " UFW_CLEAN
 if [[ "${UFW_CLEAN^^}" == "Y" ]]; then
   log_step "Cleaning UFW rules"
-  # v1.2.3 rules
-  ufw delete allow comment "CaddyNaive HTTPS"  2>/dev/null || true
-  # v1.2.x legacy rules
-  ufw delete allow comment "NaiveProxy HTTPS"  2>/dev/null || true
-  # Common rules
-  ufw delete allow comment "Mieru TCP"         2>/dev/null || true
-  ufw delete allow comment "Mieru UDP"         2>/dev/null || true
-  ufw delete allow comment "Panel Web UI"      2>/dev/null || true
-  ufw delete allow comment "Certbot HTTP-01"   2>/dev/null || true
-  ufw delete allow 8080/tcp                    2>/dev/null || true
+  ufw_rules=$(LC_ALL=C ufw status numbered) || die "Cannot inspect UFW rules"
+  # Delete by rule number from the end. Restrict deletion to the panel's tags.
+  while IFS= read -r number; do
+    [[ -n "$number" ]] || continue
+    ufw --force delete "$number" || die "Cannot delete tagged UFW rule $number"
+  done < <(awk '
+    $0 ~ /# (CaddyNaive HTTPS|NaiveProxy HTTPS|Mieru TCP|Mieru UDP|Panel Web UI|Certbot HTTP-01|ACME HTTP-01 \+ redir HTTPS)$/ {
+      if (match($0, /^\[[[:space:]]*[0-9]+\]/)) {
+        number = substr($0, 1, RLENGTH);
+        gsub(/[^0-9]/, "", number);
+        print number;
+      }
+    }' <<< "$ufw_rules" | sort -rn)
   log_info "UFW rules cleaned ✓"
 fi
 
@@ -211,20 +307,17 @@ echo ""
 read -rp "Also remove the mita (Mieru) package via apt? [y/N]: " REMOVE_MITA
 if [[ "${REMOVE_MITA^^}" == "Y" ]]; then
   log_step "Removing mita package"
-  apt-get remove -y mita 2>/dev/null || true
-  apt-get autoremove -y  2>/dev/null || true
-  rm -rf /etc/mita       2>/dev/null || true
+  apt-get -o APT::Get::AutomaticRemove=false remove -y mita || die "Could not remove the Mita package"
   log_info "mita package removed ✓"
 fi
 
 # ── Optional: remove redsocks package (lazy-installed for cascade Variant B) ──
-if dpkg -l redsocks 2>/dev/null | grep -q '^ii'; then
+if $RELAY_OWNED && ! $RELAY_SHARED && dpkg -l redsocks 2>/dev/null | grep -q '^ii'; then
   echo ""
   read -rp "Also remove the redsocks package (used by cascade relay)? [y/N]: " REMOVE_REDSOCKS
   if [[ "${REMOVE_REDSOCKS^^}" == "Y" ]]; then
     log_step "Removing redsocks package"
-    apt-get remove -y redsocks 2>/dev/null || true
-    apt-get autoremove -y      2>/dev/null || true
+    apt-get -o APT::Get::AutomaticRemove=false remove -y redsocks || die "Could not remove the redsocks package"
     log_info "redsocks package removed ✓"
   fi
 fi
@@ -240,14 +333,16 @@ echo -e "    • caddy-naive binary + service + Caddyfile"
 echo -e "    • Legacy naive binary + service (v1.2.x)"
 echo -e "    • Panel files (/opt/panel-naive-mieru)"
 echo -e "    • Configuration (/etc/rixxx-panel, /etc/caddy-naive)"
+echo -e "    • Panel-owned ISP services, profiles, runtime files and Mieru nftables table"
 echo -e "    • Fake site (/var/www/fake-site)"
 echo -e "    • Database (/var/lib/rixxx-panel/db.sqlite)"
-echo -e "    • Cascade relay (mieru-client svc, redsocks.conf, iptables REDSOCKS, watchdog/cron)"
+if $RELAY_OWNED; then echo -e "    • Panel-owned cascade relay files and rules"; fi
 echo -e "    • Logs (/var/log/caddy-naive, /var/log/panel-naive-mieru.log)"
 echo ""
 echo -e "  ${BOLD}Still installed:${NC}"
 [[ "${REMOVE_MITA^^}" != "Y" ]] && \
   echo -e "    • Mieru (mita) — remove with: ${CYAN}apt remove mita${NC}"
 echo -e "    • Node.js and PM2 — remove with: ${CYAN}npm uninstall -g pm2 && apt remove nodejs${NC}"
-echo -e "    • Let's Encrypt certificates — preserved at /etc/letsencrypt/ (if any)"
+echo -e "    • nftables and other firewall tables"
+echo -e "    • Shared certificates in /var/lib/caddy and /etc/letsencrypt (if any)"
 echo ""
