@@ -63,6 +63,8 @@ VERSION_FILE="/etc/rixxx-panel/version"
 BACKUP_DIR="/etc/rixxx-panel/backups"
 DB_PATH="/var/lib/rixxx-panel/db.sqlite"
 MITA_STATE_FILE="/var/lib/rixxx-panel/mita-state.json"
+SYSTEMD_UNIT_DIR="/etc/systemd/system"
+SYSTEM_NODE="/usr/bin/node"
 
 # v1.2.3: Caddy-forwardproxy-naive replaces standalone naive binary
 CADDY_BIN="/usr/local/bin/caddy-naive"
@@ -247,35 +249,42 @@ sync_time() {
 install_deps() {
   log_step "$(t 'Установка зависимостей' 'Installing dependencies')"
   export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq
+  apt-get update -qq || die "apt-get update failed while preparing installer dependencies"
   # Bug 1: certbot removed — Caddy uses TLS-ALPN-01 (no standalone HTTP-01 needed)
-  apt-get install -y -qq \
+  local packages=(
     curl wget git ufw unzip tar xz-utils jq \
     ca-certificates gnupg lsb-release \
-    systemd cron net-tools iproute2 \
-    coreutils acl 2>/dev/null || \
-  apt-get install -y \
-    curl wget git ufw unzip tar xz-utils jq \
-    ca-certificates gnupg lsb-release \
-    systemd cron net-tools iproute2 \
+    systemd cron net-tools iproute2 nftables \
     coreutils acl
+  )
+  apt-get install -y -qq "${packages[@]}" 2>/dev/null ||
+    apt-get install -y "${packages[@]}" ||
+    die "apt-get install failed for required packages (including nftables)"
+  command -v nft >/dev/null && nft --version >/dev/null ||
+    die "Required nftables command 'nft' is unavailable after installation"
   log_info "$(t 'Зависимости установлены ✓' 'Dependencies installed ✓')"
 }
 
 # ── Node.js 20 LTS + PM2 ──────────────────────────────────────────────────────
+system_node_supported() {
+  [[ -x "$SYSTEM_NODE" ]] && "$SYSTEM_NODE" -e '
+    const [major, minor] = process.versions.node.split(".").map(Number);
+    process.exit(major > 20 || (major === 20 && minor >= 10) ? 0 : 1);
+  '
+}
+
 install_nodejs() {
   log_step "$(t 'Установка Node.js 20 LTS' 'Installing Node.js 20 LTS')"
-  if command -v node &>/dev/null && node --version | grep -qE "^v2[0-9]"; then
-    log_info "Node.js $(node --version) — $(t 'уже установлен ✓' 'already installed ✓')"
-  else
-    curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-    apt-get install -y nodejs
-    log_info "Node.js $(node --version) $(t 'установлен ✓' 'installed ✓')"
+  if ! system_node_supported; then
+    curl -fsSL https://deb.nodesource.com/setup_20.x | bash - || die "Failed to configure the Node.js repository"
+    apt-get install -y nodejs || die "Failed to install the Node.js package"
+    system_node_supported || die "ISP Exit requires Node.js 20.10 or later at $SYSTEM_NODE"
   fi
+  log_info "Node.js $("$SYSTEM_NODE" --version) → $SYSTEM_NODE ✓"
   if command -v pm2 &>/dev/null; then
     log_info "PM2 $(pm2 --version) — $(t 'уже установлен ✓' 'already installed ✓')"
   else
-    npm install -g pm2 --silent
+    npm install -g pm2 --silent || die "Failed to install PM2"
     log_info "$(t 'PM2 установлен ✓' 'PM2 installed ✓')"
   fi
 }
@@ -340,7 +349,7 @@ install_caddy_naive() {
   [[ -z "$caddy_found" ]] && \
     die "$(t 'caddy бинарный файл не найден в архиве' 'caddy binary not found in archive')"
 
-  install -m 755 "$caddy_found" "$CADDY_BIN"
+  install -m 755 "$caddy_found" "$CADDY_BIN" || die "Failed to install Caddy at $CADDY_BIN"
   rm -rf "$tmp_dir"; cd /
 
   # Bug 1: setcap so caddy-naive can bind port 443 without root
@@ -362,33 +371,45 @@ install_caddy_naive() {
 }
 
 # ── Mieru (mita) via .deb ─────────────────────────────────────────────────────
-install_mieru() {
+unpack_mieru() {
   log_step "$(t 'Установка Mieru (mita)' 'Installing Mieru (mita)')"
   log_info "$(t 'Запрос последнего релиза...' 'Fetching latest release...')"
   local release_json
   release_json=$(curl -fsSL "$MIERU_RELEASES") || \
     die "$(t 'Ошибка запроса GitHub API для Mieru' 'Cannot fetch Mieru releases')"
-  local tag; tag=$(echo "$release_json" | jq -r '.tag_name')
+  local tag; tag=$(jq -er '.tag_name' <<< "$release_json") || die "Invalid Mita release metadata"
   log_info "$(t "Последняя версия Mieru: $tag" "Latest Mieru: $tag")"
 
   local asset_url
-  asset_url=$(echo "$release_json" | jq -r \
+  asset_url=$(jq -r \
     --arg arch "$DEB_ARCH" \
-    '.assets[] | select(.name | test("mita.*" + $arch + "\\.deb")) | .browser_download_url' | head -1)
-  [[ -z "$asset_url" ]] && \
-    asset_url=$(echo "$release_json" | jq -r \
-      --arg arch "$DEB_ARCH" \
-      '.assets[] | select(.name | test($arch + "\\.deb")) | .browser_download_url' | head -1)
+    'first(.assets[] | select(.name | test("^mita.*" + $arch + "\\.deb$")) | .browser_download_url) // empty' \
+    <<< "$release_json") || die "Unable to read the Mita package URL from release metadata"
   [[ -z "$asset_url" ]] && die "$(t "Не найден .deb Mieru для $DEB_ARCH" "No Mieru .deb for $DEB_ARCH")"
 
   local deb_file; deb_file=$(mktemp /tmp/mieru-XXXXXX.deb)
   log_info "$(t "Загрузка: $asset_url" "Downloading: $asset_url")"
-  wget -q --show-progress -O "$deb_file" "$asset_url" || \
+  if ! wget -q --show-progress -O "$deb_file" "$asset_url"; then
+    rm -f -- "$deb_file"
     die "$(t 'Ошибка загрузки Mieru .deb' 'Failed to download Mieru .deb')"
-  dpkg -i "$deb_file" 2>/dev/null || apt-get install -f -y
-  rm -f "$deb_file"
+  fi
+  if [[ $(dpkg-deb -f "$deb_file" Package) != mita ]]; then
+    rm -f -- "$deb_file"
+    die "Downloaded Mieru package is not the Mita server package"
+  fi
+  # The vendor postinst reloads systemd and starts Mita. Configure the
+  # unpacked package only once the panel, base units and ISP hooks are ready.
+  if ! dpkg --unpack "$deb_file"; then
+    rm -f -- "$deb_file"
+    die "Failed to unpack the Mita server package"
+  fi
+  rm -f -- "$deb_file"
+  local help
+  help=$(mita help 2>&1) || die "Mita binary failed to run after unpacking"
+  grep -Fq 'replace config <' <<< "$help" ||
+    die "The Mita package does not support 'mita replace config' (requires 3.38.0 or later)"
   MIERU_VERSION=$(mita version 2>/dev/null | grep -oP 'v[\d.]+' | head -1 || echo "$tag")
-  log_info "mita $(t 'установлен' 'installed') ($MIERU_VERSION) ✓"
+  log_info "Mita $MIERU_VERSION $(t 'распакован' 'unpacked') ✓"
 }
 
 # ── Interactive / non-interactive config gathering ────────────────────────────
@@ -724,10 +745,10 @@ write_caddyfile() {
   # Bug 27 + Bug 23: gather real DB users when --force / reinstall
   # Bug 23: credential lines are  basic_auth <user> <pass>  (no bare keyword)
   local naive_users_json="[]"
-  if [[ -f "$DB_PATH" ]] && command -v node &>/dev/null; then
+  if [[ -f "$DB_PATH" ]]; then
     # Bug 82: run from $PANEL_DIR so better-sqlite3 resolves (else the try/catch
     # silently returns [] and a --force reinstall would drop all naive users).
-    naive_users_json=$(cd "$PANEL_DIR" 2>/dev/null && node -e "
+    naive_users_json=$(cd "$PANEL_DIR" 2>/dev/null && "$SYSTEM_NODE" -e "
       try {
         const Database = require('better-sqlite3');
         const db = new Database('$DB_PATH', { readonly: true });
@@ -751,148 +772,54 @@ write_caddyfile() {
   # URL, …) as env-var DATA, never interpolated into the JS source — so Cyrillic
   # or special characters (quotes, backslashes, newlines) in user input can't
   # break the script.
-  if [[ -f "$template_js" ]] && command -v node &>/dev/null; then
-    caddyfile_content=$(\
-      CADDY_TEMPLATE_JS="$template_js" \
-      CADDY_USERS_JSON="$naive_users_json" \
-      CADDY_ADMIN_EMAIL="$ADMIN_EMAIL" \
-      CADDY_DOMAIN="$DOMAIN" \
-      CADDY_NAIVE_PORT="$NAIVE_PORT" \
-      CADDY_FAKE_SITE_DIR="$FAKE_SITE_DIR" \
-      CADDY_FAKE_SITE_URL="${FAKE_SITE_URL:-}" \
-      CADDY_PROBE_SECRET="$PROBE_SECRET" \
-      CADDY_PROBE_MODE="${PROBE_MODE:-bare}" \
-      CADDY_EXPOSE_PANEL="${EXPOSE_PANEL_BOOL:-0}" \
-      CADDY_PANEL_DOMAIN="${PANEL_DOMAIN:-}" \
-      CADDY_PANEL_BA_USER="${PANEL_BASIC_AUTH_USER:-}" \
-      CADDY_PANEL_BA_HASH="${PANEL_BASIC_AUTH_HASH:-}" \
-      CADDY_WEB_BASE_PATH="${WEB_BASE_PATH:-}" \
-      CADDY_PANEL_STUB_PAGE="${PANEL_STUB_PAGE:-/var/www/panel-stub/index.html}" \
-      node -e '
-        const E = process.env;
-        const t = require(E.CADDY_TEMPLATE_JS);
-        let users = [];
-        try { users = JSON.parse(E.CADDY_USERS_JSON || "[]"); } catch (_) { users = []; }
-        const cfg = {
-          adminEmail:  E.CADDY_ADMIN_EMAIL || "",
-          domain:      E.CADDY_DOMAIN || "",
-          naivePort:   parseInt(E.CADDY_NAIVE_PORT, 10) || 8443,
-          fakeSiteDir: E.CADDY_FAKE_SITE_DIR || "",
-          fakeSiteUrl: E.CADDY_FAKE_SITE_URL || "",
-          probeSecret: E.CADDY_PROBE_SECRET || "",
-          probeMode:   E.CADDY_PROBE_MODE || "bare",
-          logFile:     "/var/log/caddy-naive/access.log",
-          // v1.4.0: panel external-access subdomain block
-          exposePanel:        E.CADDY_EXPOSE_PANEL === "1",
-          panelDomain:        E.CADDY_PANEL_DOMAIN || "",
-          panelBasicAuthUser: E.CADDY_PANEL_BA_USER || "",
-          panelBasicAuthHash: E.CADDY_PANEL_BA_HASH || "",
-          webBasePath:        E.CADDY_WEB_BASE_PATH || "",
-          panelStubPage:      E.CADDY_PANEL_STUB_PAGE || "/var/www/panel-stub/index.html",
-          panelPort:          3000
-        };
-        process.stdout.write(t.render(cfg, users));
-      ' 2>>"$INSTALL_LOG") || true
-    if [[ -z "${caddyfile_content:-}" ]]; then
-      log_warn "$(t 'caddyTemplate.js вернул пустой вывод — используем встроенный шаблон' \
-                   'caddyTemplate.js render returned empty output — using inline fallback')"
-    fi
-  fi
-
-  # Fallback: render inline (identical rules — used before panel is installed)
-  if [[ -z "${caddyfile_content:-}" ]]; then
-    # Bug 23: placeholder uses  basic_auth <user> <pass>  (no bare keyword)
-    local placeholder_user="_placeholder_install"
-    local placeholder_pass
-    placeholder_pass=$(openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 32)
-
-    local auth_lines
-    if [[ "$naive_users_json" != "[]" ]] && command -v node &>/dev/null; then
-      # Bug 101: pass the user list as env-var DATA, not interpolated source.
-      auth_lines=$(CADDY_USERS_JSON="$naive_users_json" node -e '
-        let rows = [];
-        try { rows = JSON.parse(process.env.CADDY_USERS_JSON || "[]"); } catch (_) { rows = []; }
-        rows.forEach(u => process.stdout.write("    basic_auth " + u.username + " " + u.password + "\n"));
-      ' 2>/dev/null || true)
-    fi
-    if [[ -z "${auth_lines:-}" ]]; then
-      auth_lines="    basic_auth ${placeholder_user} ${placeholder_pass}"
-    fi
-
-    # Bug 81: probe_resistance mode — 'off' (none) | 'bare' (keyword only) | 'secret' (with token)
-    local probe_line=""
-    case "${PROBE_MODE:-bare}" in
-      off)    probe_line="" ;;
-      secret) [[ -n "${PROBE_SECRET:-}" ]] && probe_line="    probe_resistance ${PROBE_SECRET}" || probe_line="    probe_resistance" ;;
-      *)      probe_line="    probe_resistance" ;;
-    esac
-
-    # Bug 28: no tls directive — Caddy automatic HTTPS handles it
-    # Bug 29: order: basic_auth → hide_ip → hide_via → probe_resistance
-    # Bug 30: order forward_proxy first
-    # Bug 38: roll_keep_for 720h instead of roll_keep 5
-    # Bug 21: no site-level log block
-    caddyfile_content="{
-  # Bug 30 / Bug 102 (CRITICAL): forward_proxy before ANY handler. 'before
-  # file_server' let mirror-mode reverse_proxy (Bug 98) hijack authenticated
-  # CONNECT → all naive keys broke. 'first' covers both file_server and
-  # reverse_proxy masquerade modes.
-  order forward_proxy first
-  # Bug 80: HTTP/1.1 + HTTP/2 only (disable HTTP/3 / QUIC)
-  servers {
-    protocols h1 h2
-  }
-  email ${ADMIN_EMAIL}
-  admin off
-  # Global = runtime logger only (stderr/journald). NOT access logs.
-  log {
-    output stderr
-    format console
-    level ERROR
-  }
-}
-
-# HTTP → HTTPS redirect + ACME HTTP-01 fallback
-:80 {
-  redir https://{host}{uri} permanent
-}
-
-:${NAIVE_PORT}, ${DOMAIN} {
-  # Bug 83 / Bug 88: known-good reference server. Listener is the catch-all
-  # port plus domain on one site-address line, explicit tls, no route wrapper.
-  # NOTE: keep this comment free of double-quote and angle-bracket chars -
-  # caddyfile_content is a double-quoted shell assignment, so a stray quote
-  # would close the string and a colon-redirect would be parsed as a file
-  # ('line 665: port: No such file or directory' was Bug 88).
-  tls ${ADMIN_EMAIL}
-
-  # Traffic accounting: per-site ACCESS log -> JSON line per request with
-  # request.user_id + byte counters that parseCaddyTraffic() sums per user.
-  log {
-    output file /var/log/caddy-naive/access.log {
-      roll_size     50mb
-      roll_keep_for 720h
-    }
-    format json
-  }
-
-  forward_proxy {
-${auth_lines}
-    hide_ip
-    hide_via"
-    [[ -n "$probe_line" ]] && caddyfile_content+="
-${probe_line}"
-    caddyfile_content+="
-  }
-
-  file_server {
-    root ${FAKE_SITE_DIR}
-  }
-}"
-  fi
+  caddyfile_content=$(\
+    CADDY_TEMPLATE_JS="$template_js" \
+    ISP_PROFILES_JS="$PANEL_DIR/server/ispExit.js" \
+    CADDY_USERS_JSON="$naive_users_json" \
+    CADDY_ADMIN_EMAIL="$ADMIN_EMAIL" \
+    CADDY_DOMAIN="$DOMAIN" \
+    CADDY_NAIVE_PORT="$NAIVE_PORT" \
+    CADDY_FAKE_SITE_DIR="$FAKE_SITE_DIR" \
+    CADDY_FAKE_SITE_URL="${FAKE_SITE_URL:-}" \
+    CADDY_PROBE_SECRET="$PROBE_SECRET" \
+    CADDY_PROBE_MODE="${PROBE_MODE:-bare}" \
+    CADDY_EXPOSE_PANEL="${EXPOSE_PANEL_BOOL:-0}" \
+    CADDY_PANEL_DOMAIN="${PANEL_DOMAIN:-}" \
+    CADDY_PANEL_BA_USER="${PANEL_BASIC_AUTH_USER:-}" \
+    CADDY_PANEL_BA_HASH="${PANEL_BASIC_AUTH_HASH:-}" \
+    CADDY_WEB_BASE_PATH="${WEB_BASE_PATH:-}" \
+    CADDY_PANEL_STUB_PAGE="${PANEL_STUB_PAGE:-/var/www/panel-stub/index.html}" \
+    "$SYSTEM_NODE" -e '
+      const E = process.env;
+      const t = require(E.CADDY_TEMPLATE_JS);
+      const profile = require(E.ISP_PROFILES_JS).readProfile("naive");
+      let users = [];
+      try { users = JSON.parse(E.CADDY_USERS_JSON || "[]"); } catch (_) { users = []; }
+      const cfg = {
+        adminEmail:  E.CADDY_ADMIN_EMAIL || "",
+        domain:      E.CADDY_DOMAIN || "",
+        naivePort:   parseInt(E.CADDY_NAIVE_PORT, 10) || 8443,
+        fakeSiteDir: E.CADDY_FAKE_SITE_DIR || "",
+        fakeSiteUrl: E.CADDY_FAKE_SITE_URL || "",
+        probeSecret: E.CADDY_PROBE_SECRET || "",
+        probeMode:   E.CADDY_PROBE_MODE || "bare",
+        logFile:     "/var/log/caddy-naive/access.log",
+        ispNaiveToken: profile.enabled ? profile.localToken : "",
+        // v1.4.0: panel external-access subdomain block
+        exposePanel:        E.CADDY_EXPOSE_PANEL === "1",
+        panelDomain:        E.CADDY_PANEL_DOMAIN || "",
+        panelBasicAuthUser: E.CADDY_PANEL_BA_USER || "",
+        panelBasicAuthHash: E.CADDY_PANEL_BA_HASH || "",
+        webBasePath:        E.CADDY_WEB_BASE_PATH || "",
+        panelStubPage:      E.CADDY_PANEL_STUB_PAGE || "/var/www/panel-stub/index.html",
+        panelPort:          3000
+      };
+      process.stdout.write(t.render(cfg, users));
+    ' 2>>"$INSTALL_LOG") || die "Failed to render the Caddyfile (see $INSTALL_LOG)"
 
   # Write atomically
-  local tmp_file="${CADDY_FILE}.new"
+  local tmp_file
+  tmp_file=$(mktemp "${CADDY_FILE}.new.XXXXXX") || die "Failed to create a temporary Caddyfile"
   printf '%s\n' "$caddyfile_content" > "$tmp_file"
   mv "$tmp_file" "$CADDY_FILE"
   chmod 640 "$CADDY_FILE"
@@ -941,7 +868,7 @@ write_caddy_service() {
                  'naive.service removed (replaced by caddy-naive.service) ✓')"
   fi
 
-  cat > /etc/systemd/system/caddy-naive.service <<SVCCADDY
+  cat > "$SYSTEMD_UNIT_DIR/caddy-naive.service" <<SVCCADDY || die "Failed to write $SYSTEMD_UNIT_DIR/caddy-naive.service"
 [Unit]
 Description=Caddy forwardproxy-naive Server
 Documentation=https://github.com/klzgrad/forwardproxy
@@ -998,15 +925,34 @@ write_mita_state() {
   MITA_PORT_START="$MIERU_PORT_START" \
   MITA_PORT_END="$MIERU_PORT_END" \
   MITA_OUT="$MITA_STATE_FILE" \
-  node -e '
+  MITA_DB_PATH="$DB_PATH" \
+  ISP_PROFILES_JS="$PANEL_DIR/server/ispExit.js" \
+  "$SYSTEM_NODE" -e '
     const fs = require("fs");
     const E = process.env;
     const start = parseInt(E.MITA_PORT_START, 10);
     const end   = parseInt(E.MITA_PORT_END, 10);
     const portBindings = [];
     for (let p = start; p <= end; p++) portBindings.push({ port: p, protocol: "TCP" });
-    const cfg = { portBindings, users: [], loggingLevel: "INFO", mtu: 1400 };
-    fs.writeFileSync(E.MITA_OUT, JSON.stringify(cfg, null, 2), { encoding: "utf8" });
+    const users = [];
+    if (fs.existsSync(E.MITA_DB_PATH)) {
+      const Database = require("module").createRequire(E.ISP_PROFILES_JS)("better-sqlite3");
+      const db = new Database(E.MITA_DB_PATH, { readonly: true });
+      for (const user of db.prepare("SELECT username, password, protocols FROM users").all()) {
+        let protocols = ["naive", "mieru"];
+        try { protocols = JSON.parse(user.protocols || "[\"naive\",\"mieru\"]"); } catch {}
+        if (!Array.isArray(protocols) || protocols.includes("mieru")) {
+          users.push({ name: user.username, password: user.password || "" });
+        }
+      }
+      db.close();
+    }
+    const cfg = { portBindings, users, loggingLevel: "INFO", mtu: 1400 };
+    const egress = require(E.ISP_PROFILES_JS).configuredMitaEgress({});
+    if (Object.keys(egress).length) cfg.egress = egress;
+    const tmp = E.MITA_OUT + ".new";
+    fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { mode: 0o600 });
+    fs.renameSync(tmp, E.MITA_OUT);
   ' || die "$(t 'Не удалось записать mita state' 'Failed to write mita state')"
   chmod 600 "$MITA_STATE_FILE"
   log_info "$(t "Mita state file → $MITA_STATE_FILE ✓" "Mita state file → $MITA_STATE_FILE ✓")"
@@ -1014,15 +960,30 @@ write_mita_state() {
 
 # ── Systemd: mita (ensure exists) ─────────────────────────────────────────────
 write_mita_service() {
-  if [[ ! -f /lib/systemd/system/mita.service ]] && \
-     [[ ! -f /etc/systemd/system/mita.service ]]; then
-    cat > /etc/systemd/system/mita.service <<MITSVC
+  local dir
+  for dir in "$SYSTEMD_UNIT_DIR" /run/systemd/system /usr/local/lib/systemd/system /usr/lib/systemd/system /lib/systemd/system; do
+    [[ ! -e "$dir/mita.service" && ! -L "$dir/mita.service" ]] || return 0
+  done
+  if ! id -u mita >/dev/null 2>&1; then
+    useradd --system --user-group --no-create-home --home-dir /var/lib/mita \
+      --shell /usr/sbin/nologin mita || die "Failed to create the dedicated mita system account"
+  fi
+  cat > "$SYSTEMD_UNIT_DIR/mita.service" <<'MITSVC' || die "Failed to write $SYSTEMD_UNIT_DIR/mita.service"
 [Unit]
 Description=Mieru Proxy Server (mita)
 After=network.target
 
 [Service]
-Type=simple
+Type=exec
+User=mita
+Group=mita
+ConfigurationDirectory=mita
+ConfigurationDirectoryMode=0750
+RuntimeDirectory=mita
+RuntimeDirectoryMode=0750
+StateDirectory=mita
+StateDirectoryMode=0750
+AmbientCapabilities=CAP_NET_BIND_SERVICE
 ExecStart=/usr/bin/mita run
 Restart=on-failure
 RestartSec=5
@@ -1031,6 +992,111 @@ LimitNOFILE=1048576
 [Install]
 WantedBy=multi-user.target
 MITSVC
+}
+
+install_isp_unit() {
+  local source=$1 target=$2 dir tmp
+  if [[ -e "$target" || -L "$target" ]]; then
+    cmp -s -- "$source" "$target" || die "Existing systemd file conflicts with ISP Exit: $target"
+    return
+  fi
+  dir=$(dirname -- "$target")
+  mkdir -p -- "$dir" || die "Failed to create the ISP unit directory for $target"
+  tmp=$(mktemp "$dir/.vpn-panel-isp.XXXXXX") || die "Failed to create a temporary ISP systemd file for $target"
+  if ! install -m 644 -- "$source" "$tmp" ||
+     { ! ln -T -- "$tmp" "$target" && ! cmp -s -- "$source" "$target"; }; then
+    rm -f -- "$tmp"
+    die "Failed to install ISP systemd file: $target"
+  fi
+  rm -f -- "$tmp"
+}
+
+install_isp_dropin() {
+  local service=$1 source=$2 runtime=$3 dir existing match=""
+  dir="$SYSTEMD_UNIT_DIR/$service.service.d"
+  # A prior manual installation may have used a different file name.
+  for existing in "$dir"/*.conf; do
+    [[ -f "$existing" ]] || continue
+    if cmp -s -- "$source" "$existing"; then
+      [[ -z "$match" ]] || die "Duplicate ISP Exit drop-ins for $service: $match and $existing"
+      match="$existing"
+    elif grep -E '^[[:space:]]*Exec(StartPre|StartPost|Reload)[[:space:]]*=' "$existing" |
+         grep -F -- "$runtime" >/dev/null; then
+      die "Existing systemd drop-in already configures ISP Exit for $service: $existing"
+    fi
+  done
+  if [[ -z "$match" ]]; then
+    install_isp_unit "$source" "$dir/$(basename -- "$source")"
+  fi
+}
+
+install_isp_units() {
+  local deploy="$PANEL_DIR/deploy/isp-exit" runtime="$PANEL_DIR/server/ispRuntime.js"
+  local file
+  for file in vpn-panel-isp@.service caddy-naive.conf mita.conf; do
+    [[ -r "$deploy/$file" ]] || die "Missing required ISP systemd file: $deploy/$file"
+  done
+  [[ -r "$runtime" ]] && "$SYSTEM_NODE" --check "$runtime" ||
+    die "ISP runtime is missing or invalid: $runtime (Node.js: $SYSTEM_NODE)"
+  grep -Fxq "ExecStart=$SYSTEM_NODE $runtime serve %i" "$deploy/vpn-panel-isp@.service" &&
+    grep -Fxq "ExecStartPre=+$SYSTEM_NODE $runtime guard naive" "$deploy/caddy-naive.conf" &&
+    grep -Fxq "ExecReload=+$SYSTEM_NODE $runtime guard naive" "$deploy/caddy-naive.conf" &&
+    grep -Fxq "ExecStartPre=+$SYSTEM_NODE $runtime guard mieru" "$deploy/mita.conf" &&
+    grep -Fxq "ExecStartPost=+$SYSTEM_NODE $runtime reconcile mieru" "$deploy/mita.conf" ||
+    die "ISP unit paths do not match the installed Node.js and ispRuntime.js paths"
+
+  install_isp_unit "$deploy/vpn-panel-isp@.service" "$SYSTEMD_UNIT_DIR/vpn-panel-isp@.service"
+  install_isp_dropin caddy-naive "$deploy/caddy-naive.conf" "$runtime"
+  install_isp_dropin mita "$deploy/mita.conf" "$runtime"
+}
+
+verify_mita_unit() {
+  local user dynamic private_network
+  user=$(systemctl show mita.service -p User --value) || die "Cannot read User for mita.service"
+  dynamic=$(systemctl show mita.service -p DynamicUser --value) || die "Cannot read DynamicUser for mita.service"
+  private_network=$(systemctl show mita.service -p PrivateNetwork --value) ||
+    die "Cannot read PrivateNetwork for mita.service"
+  [[ "$user" == mita && "$dynamic" == no && "$private_network" == no ]] ||
+    die "mita.service must use static User=mita, DynamicUser=no and the host network"
+}
+
+verify_mita_uid() {
+  ISP_RUNTIME="$PANEL_DIR/server/ispRuntime.js" "$SYSTEM_NODE" -e '
+    const { execFileSync } = require("node:child_process");
+    const { mitaUid } = require(process.env.ISP_RUNTIME);
+    mitaUid((bin, args) => execFileSync(bin, args, {
+      encoding: "utf8", timeout: 5000, stdio: ["ignore", "pipe", "pipe"]
+    }).trim());
+  ' || die "mita.service must have a dedicated non-root UID used only by its own processes"
+}
+
+prepare_isp_services() {
+  write_mita_service
+  install_isp_units
+  systemctl daemon-reload || die "systemd could not reload the installed ISP units"
+  verify_mita_unit
+  # Package postinst starts mita.service. Its user and directories are created
+  # by the package before that start; the ISP hooks are already in place.
+  if id -u mita >/dev/null 2>&1; then verify_mita_uid; fi
+  dpkg --configure mita || die "Failed to configure the Mita server package"
+}
+
+verify_caddy_isp_support() {
+  if ! "$CADDY_BIN" validate --config - --adapter caddyfile <<'ISP_CADDYFILE'
+{
+  admin off
+  auto_https off
+  order forward_proxy first
+}
+http://127.0.0.1:12346 {
+  forward_proxy {
+    basic_auth fixture fixture
+    upstream http://127.0.0.1:12347
+  }
+}
+ISP_CADDYFILE
+  then
+    die "Caddy does not support the required local HTTP forward_proxy upstream (127.0.0.1:12347)"
   fi
 }
 
@@ -1047,34 +1113,16 @@ _ufw_mieru_rule() {
 
 # ── UFW ───────────────────────────────────────────────────────────────────────
 # Bug 20: port 80 required for ACME HTTP-01 challenge.
-# Bug 36: backup UFW rules before reset; interactive-mode prompts for confirmation.
 setup_ufw() {
   log_step "$(t 'Настройка UFW' 'Configuring UFW firewall')"
+  local status backup
+  status=$(ufw status verbose) || die "Failed to read existing UFW rules"
+  mkdir -p "$BACKUP_DIR"
+  backup="$BACKUP_DIR/ufw-before-install-$(date +%Y%m%d-%H%M%S).rules"
+  printf '%s\n' "$status" > "$backup"
+  log_info "$(t "Резервная копия правил UFW: $backup" "UFW rules backup: $backup")"
 
-  # Bug 36: backup current rules before --force reset
-  if command -v ufw &>/dev/null; then
-    local ufw_bak="/etc/rixxx-panel/backups/ufw-before-install-$(date +%Y%m%d-%H%M%S).rules"
-    mkdir -p "$(dirname "$ufw_bak")"
-    ufw status verbose 2>/dev/null > "$ufw_bak" || true
-    log_info "$(t "Резервная копия правил UFW: $ufw_bak" "UFW rules backup: $ufw_bak")"
-  fi
-
-  # Bug 36: prompt for confirmation in interactive mode
-  if ! $NON_INTERACTIVE; then
-    echo ""
-    echo -e "${YELLOW}$(t 'UFW --force reset удалит все текущие правила!' \
-                         'UFW --force reset will erase all existing rules!')${NC}"
-    read -rp "$(t '  Продолжить? [Д/н]: ' '  Continue? [Y/n]: ')" _ufw_confirm
-    local _uc="${_ufw_confirm:-Y}"
-    if $LANG_RU; then
-      [[ "${_uc^^}" =~ ^(Н|N)$ ]] && { log_info "$(t 'UFW пропущен.' 'UFW skipped.')"; return; }
-    else
-      [[ "${_uc^^}" == "N" ]] && { log_info "UFW skipped."; return; }
-    fi
-  fi
-  ufw --force reset
-  ufw default deny incoming
-  ufw default allow outgoing
+  # Add the panel's ports without changing the existing rules or default policy.
   ufw allow ssh
   ufw allow 80/tcp comment "ACME HTTP-01 + redir HTTPS"
   ufw allow "${NAIVE_PORT}/tcp" comment "CaddyNaive HTTPS"
@@ -1083,7 +1131,9 @@ setup_ufw() {
   _ufw_mieru_rule "$MIERU_PORT_START" "$MIERU_PORT_END" udp "Mieru UDP"
   # v1.4.0: NO bare panel port. External panel access is via the Caddy TLS
   # subdomain on :443 only (already covered by 80/443 + naive port rules above).
-  ufw --force enable || true
+  if [[ "$status" != "Status: active"* ]]; then
+    ufw --force enable || die "Failed to enable UFW after adding the panel rules"
+  fi
   log_info "$(t 'Правила UFW применены ✓' 'UFW rules applied ✓')"
 }
 
@@ -1108,7 +1158,10 @@ prepare_install_source() {
   fi
 
   local file
-  for file in VERSION panel/package.json panel/server/index.js panel/server/caddyTemplate.js panel/server/mitaLifecycle.js panel/public/index.html install.sh update.sh uninstall.sh; do
+  for file in VERSION install.sh update.sh uninstall.sh panel/package.json panel/public/index.html \
+      panel/server/index.js panel/server/caddyTemplate.js panel/server/mitaLifecycle.js \
+      panel/server/ispExit.js panel/server/ispRuntime.js panel/server/ispTunnel.js \
+      panel/deploy/isp-exit/vpn-panel-isp@.service panel/deploy/isp-exit/caddy-naive.conf panel/deploy/isp-exit/mita.conf; do
     [[ -f "$PANEL_SOURCE/$file" ]] || die "Incomplete VPN-Panel checkout at $PANEL_SOURCE: missing $file"
   done
   # Deploy the scripts from the selected tree only if they target this fork.
@@ -1127,7 +1180,7 @@ prepare_install_source() {
 install_panel() {
   log_step "$(t 'Установка веб-панели' 'Installing web panel')"
   mkdir -p "$PANEL_DIR"
-  cp -r "$PANEL_SOURCE/panel/." "$PANEL_DIR/"
+  cp -r "$PANEL_SOURCE/panel/." "$PANEL_DIR/" || die "Failed to copy VPN-Panel files to $PANEL_DIR"
   local file
   for file in install.sh update.sh uninstall.sh VERSION; do
     cp "$PANEL_SOURCE/$file" "$PANEL_DIR/$file"
@@ -1138,7 +1191,7 @@ install_panel() {
   chmod +x "$PANEL_DIR/update.sh" "$PANEL_DIR/install.sh" "$PANEL_DIR/uninstall.sh"
   log_info "$(t "Скрипты обновления установлены → $PANEL_DIR ✓" "Update scripts installed → $PANEL_DIR ✓")"
 
-  ( cd "$PANEL_DIR" && npm install --production --silent )
+  ( cd "$PANEL_DIR" && npm install --production --silent ) || die "Failed to install the web panel dependencies"
   log_info "$(t 'npm зависимости установлены ✓' 'npm dependencies installed ✓')"
 }
 
@@ -1286,9 +1339,7 @@ VEREOF
 # Bug 42:  caddy user + all dirs created BEFORE systemctl restart so the service
 #          can write logs and ACME certs without permission-denied errors.
 # Bug 43:  /var/lib/caddy created + owned by caddy for ACME cert storage.
-# Bug 61:  Caddy failure is non-fatal — install continues so the user can reach
-#          the panel UI and diagnose/fix from there.
-# Bug 62:  ACME port-wait loop warns if :443 is not listening after 60 s.
+# Wait up to 60s for Caddy's TCP socket.
 caddy_listens() {
   local main_pid
   main_pid=$(systemctl show caddy-naive -p MainPID --value) || return 1
@@ -1346,48 +1397,37 @@ start_services() {
   # Belt-and-suspenders: ensure the Caddyfile is right.
   chmod 640 "$CADDY_FILE" 2>/dev/null || true
 
-  write_mita_service
-  systemctl daemon-reload
-
-  # ── 5. caddy-naive (Bug 61: non-fatal — continue if Caddy fails) ─────────────
-  systemctl enable caddy-naive
+  # ── 5. caddy-naive ─────────────────────────────────────────────────────────
+  systemctl enable caddy-naive || die "Failed to enable caddy-naive.service"
   # Bug 79b: clear any prior failure storm so restart isn't blocked by
   # "Start request repeated too quickly" after we've just fixed perms/caps.
   systemctl reset-failed caddy-naive 2>/dev/null || true
-  systemctl restart caddy-naive || true
-  sleep 2
-  if systemctl is-active --quiet caddy-naive; then
-    log_info "$(t 'caddy-naive запущен ✓' 'caddy-naive started ✓')"
-    # Bug 58: wait up to 60s for port 443 to appear (ACME challenge may delay it)
-    local _port_wait=0
-    while [[ $_port_wait -lt 30 ]]; do
-      caddy_listens && break
-      sleep 2; (( ++_port_wait ))
-    done
-    if ! caddy_listens; then
-      log_warn "$(t "caddy-naive ещё не слушает :${NAIVE_PORT} после 60 с — ACME challenge может быть в процессе" \
-                   "caddy-naive not yet listening on :${NAIVE_PORT} after 60 s — ACME challenge may still be running")"
-      log_warn "$(t 'Проверьте: dig +short $DOMAIN, journalctl -u caddy-naive -n 50' \
-                   'Check: dig +short $DOMAIN, journalctl -u caddy-naive -n 50')"
-    fi
-  else
-    # Bug 61: non-fatal — dump journal then warn; panel + mita still installed
-    log_error "$(t 'caddy-naive не запустился! Вывод journalctl:' \
-                   'caddy-naive failed to start! journalctl output:')"
+  if ! systemctl restart caddy-naive || ! systemctl is-active --quiet caddy-naive; then
     journalctl -u caddy-naive -n 40 --no-pager 2>/dev/null || true
-    log_warn "$(t \
-      'caddy-naive не активен — установка продолжается. После входа в панель запустите: bash update.sh --repair' \
-      'caddy-naive is not active — install continues. After opening the panel run: bash update.sh --repair')"
+    die "$(t 'Не удалось запустить caddy-naive.service' 'Failed to start caddy-naive.service')"
   fi
+  # ACME setup or service initialization can delay the TCP socket.
+  local _port_wait=0
+  while [[ $_port_wait -lt 30 ]]; do
+    caddy_listens && break
+    sleep 2; (( ++_port_wait ))
+  done
+  if ! caddy_listens; then
+    journalctl -u caddy-naive -n 40 --no-pager 2>/dev/null || true
+    die "$(t "caddy-naive не слушает TCP-порт $NAIVE_PORT после 60 с" \
+             "caddy-naive is not listening on TCP port $NAIVE_PORT after 60 seconds")"
+  fi
+  log_info "$(t 'caddy-naive запущен ✓' 'caddy-naive started ✓')"
 
-  systemctl enable mita 2>/dev/null || true
-  if node "$PANEL_DIR/server/mitaLifecycle.js" "$MITA_STATE_FILE"; then
-    log_info "$(t 'Начальная конфигурация Mita сохранена; служба ждёт первого пользователя' \
-                 'Initial Mita configuration saved; service waits for its first user')"
-  else
-    log_warn "$(t 'Не удалось сохранить начальную конфигурацию Mita — journalctl -u mita -n 30' \
-                 'Failed to save initial Mita configuration — journalctl -u mita -n 30')"
+  systemctl enable mita || die "Failed to enable mita.service"
+  if ! systemctl start mita; then
+    journalctl -u mita -n 40 --no-pager 2>/dev/null || true
+    die "Failed to start mita.service for initial configuration"
   fi
+  verify_mita_uid
+  "$SYSTEM_NODE" "$PANEL_DIR/server/mitaLifecycle.js" "$MITA_STATE_FILE" ||
+    die "Failed to apply the initial Mita configuration (journalctl -u mita -n 30)"
+  log_info "$(t 'Конфигурация Mita применена ✓' 'Mita configuration applied ✓')"
 
   # PM2 panel
   cd "$PANEL_DIR"
@@ -1404,8 +1444,9 @@ start_services() {
       --log /var/log/panel-naive-mieru.log \
       --time 2>/dev/null || \
   LANG=C.UTF-8 LC_ALL=C.UTF-8 NODE_ENV=production PANEL_HOST="$panel_host" PANEL_PORT=3000 \
-    pm2 start server/index.js --name panel-naive-mieru --time
-  pm2 save
+    pm2 start server/index.js --name panel-naive-mieru --time ||
+    die "Failed to start the web panel with PM2"
+  pm2 save || die "Failed to save the web panel process list with PM2"
   pm2 startup systemd -u root --hp /root 2>/dev/null | tail -1 | bash 2>/dev/null || true
   log_info "$(t 'Панель запущена через PM2 ✓' 'Panel started via PM2 ✓')"
   cd /
@@ -1469,9 +1510,9 @@ smoke_test_configs() {
   if echo "$login_res" | grep -q '"ok":true'; then
     echo -e "  ${GREEN}✓${NC} smoke login OK"; (( ++pass ))
   else
-    echo -e "  ${YELLOW}⚠${NC}  smoke login skipped (panel may still be starting)"
+    echo -e "  ${RED}✗${NC} smoke login failed"
     rm -f "$cookie_file"
-    return 0
+    return 1
   fi
 
   # Create test user
@@ -1487,7 +1528,7 @@ smoke_test_configs() {
     echo -e "  ${GREEN}✓${NC} smoke test user created (id: ${user_id:0:8}…)"; (( ++pass ))
   else
     echo -e "  ${RED}✗${NC} smoke test user creation failed"; (( ++fail ))
-    rm -f "$cookie_file"; return 0
+    rm -f "$cookie_file"; return 1
   fi
 
   if smoke_wait_for_apply "$panel_url" "$cookie_file"; then
@@ -1551,30 +1592,31 @@ smoke_test_configs() {
 
   echo ""
   echo -e "  Config smoke: ${GREEN}$pass passed${NC}  ${RED}$fail failed${NC}"
-  return 0
+  (( fail == 0 ))
 }
 
 # ── Smoke tests ───────────────────────────────────────────────────────────────
 smoke_test() {
   log_step "$(t 'Smoke-тесты' 'Running smoke tests')"
   sleep 5
-  local pass=0 fail=0
+  local pass=0 fail=0 required_fail=0
 
   chk() {
     if eval "$2" &>/dev/null; then
       echo -e "  ${GREEN}✓${NC} $1"; (( ++pass ))
     else
       echo -e "  ${RED}✗${NC} $1"; (( ++fail ))
+      if [[ "${3:-}" == required ]]; then (( ++required_fail )); fi
     fi
   }
 
   # caddy-naive checks
-  chk "caddy-naive version"          "timeout 5 $CADDY_BIN version || $CADDY_BIN --version"
-  chk "caddy-naive.service active"   "systemctl is-active --quiet caddy-naive"
-  chk "caddy-naive TCP port :${NAIVE_PORT} owned by the service" "caddy_listens"
-  chk "Caddyfile present"            "[[ -f $CADDY_FILE ]]"
-  chk "fake-site index.html readable by caddy" "runuser -u caddy -- test -r \"$FAKE_SITE_DIR/index.html\""
-  chk "panel-stub index.html readable by caddy" "runuser -u caddy -- test -r \"$PANEL_STUB_PAGE\""
+  chk "caddy-naive version"          "timeout 5 $CADDY_BIN version || $CADDY_BIN --version" required
+  chk "caddy-naive.service active"   "systemctl is-active --quiet caddy-naive" required
+  chk "caddy-naive TCP port :${NAIVE_PORT} owned by the service" "caddy_listens" required
+  chk "Caddyfile present"            "[[ -f $CADDY_FILE ]]" required
+  chk "fake-site index.html readable by caddy" "runuser -u caddy -- test -r \"$FAKE_SITE_DIR/index.html\"" required
+  chk "panel-stub index.html readable by caddy" "runuser -u caddy -- test -r \"$PANEL_STUB_PAGE\"" required
 
   # mita tests
   chk "mita.service enabled"         "systemctl is-enabled mita"
@@ -1584,8 +1626,9 @@ smoke_test() {
        systemctl is-enabled mita"
 
   # Panel
-  chk "Panel responds :3000"         "curl -sf http://127.0.0.1:3000/ -o /dev/null"
-  chk "config.json present"          "[[ -f $PANEL_CONFIG ]]"
+  chk "Panel responds :3000" \
+      "curl -sf --retry 4 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:3000/ -o /dev/null" required
+  chk "config.json present"          "[[ -f $PANEL_CONFIG ]]" required
   chk "version file present"         "[[ -f $VERSION_FILE ]]"
 
   # probe_resistance secret saved
@@ -1603,10 +1646,15 @@ smoke_test() {
   echo -e "  $(t 'Результат' 'Results'): ${GREEN}$pass $(t 'прошло' 'passed')${NC}  ${RED}$fail $(t 'упало' 'failed')${NC}"
   (( fail > 0 )) && log_warn "$(t 'Проверьте логи: journalctl -u caddy-naive mita -n 30' \
                                   'Check logs: journalctl -u caddy-naive mita -n 30')"
+  if (( required_fail > 0 )); then
+    die "$(t 'Обязательные проверки Caddy или панели не пройдены; см. ошибки выше' \
+             'Required Caddy or web panel checks failed; see failed checks above')"
+  fi
 
   # Bug 14: config smoke tests (require panel running + ADMIN_PASS set)
   if [[ -n "${ADMIN_PASS:-}" ]]; then
-    smoke_test_configs
+    smoke_test_configs || die "$(t 'Проверка входа или конфигураций панели не пройдена; см. ошибки выше' \
+                                  'Web panel login or client configuration checks failed; see failed checks above')"
   fi
 }
 
@@ -1772,21 +1820,25 @@ main() {
   prepare_install_source
   install_nodejs
   install_caddy_naive
-  install_mieru
   gather_config
   setup_fake_site
   setup_panel_stub
-  write_mita_state
-  write_caddyfile
-  write_caddy_service
   # Bug 41: install_panel BEFORE write_config_json so that bcryptjs (from
   # panel/node_modules) is available when we call  node -e "require('bcryptjs')"
   install_panel
   write_config_json
-  write_version
+  write_mita_state
+  write_caddyfile
+  write_caddy_service
+  verify_caddy_isp_support
   tune_network      # BBR + UDP buffers (uses panel/scripts/sysctl_tune.sh)
   ensure_ipv4_preference   # Bug 103: force IPv4 when no working IPv6 route
   maybe_ufw
+  # Do this after the last possible apt-get invocation, including htpasswd
+  # fallback, so an unrelated apt call cannot configure Mita before the hooks.
+  unpack_mieru
+  write_version
+  prepare_isp_services
   start_services
   smoke_test
   smoke_test_outbound      # Bug 103: verify real egress (curl -4 / -6)
