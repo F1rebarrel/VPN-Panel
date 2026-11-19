@@ -42,7 +42,6 @@ on_error() {
   local exit_code=$?
   local line_no=${1:-?}
   log_error "update.sh aborted at line ${line_no} (exit ${exit_code})."
-  log_error "Re-run with: sudo bash /opt/panel-naive-mieru/update.sh --force -y   (or check the message above)"
   exit "$exit_code"
 }
 trap 'on_error $LINENO' ERR
@@ -84,6 +83,9 @@ MODE=""
 EXPOSE_DOMAIN=""
 PANEL_BA_PASS_FLAG=""
 WEB_BASE_PATH_FLAG=""
+MAINTENANCE_STAGE="read-only preflight"
+MAINTENANCE_WRITES_STARTED=false
+PANEL_RESTORE_PENDING=false
 
 # ── Parse args ────────────────────────────────────────────────────────────────
 parse_args() {
@@ -237,8 +239,7 @@ SYSCTL
     && log_info "IPv6 disabled (sysctl, survives reboot) ✓" \
     || log_warn "Could not apply IPv6 sysctl"
 
-  # Restart mita so it re-resolves over IPv4 and drops the error backlog.
-  systemctl try-restart mita 2>/dev/null || true
+  # The maintenance flow starts Mita separately, after rechecking its guard.
 }
 
 # Bug A (v1.3.1) / Bug 104 (v1.4.2): the panel UI shows cfg.version read from
@@ -366,6 +367,7 @@ migrate_config() {
   if [[ "$has_mode" != "true" ]]; then
     local tmp; tmp=$(mktemp)
     if jq '.probeMode = "bare"' "$PANEL_CONFIG" > "$tmp" 2>/dev/null && [[ -s "$tmp" ]]; then
+      MAINTENANCE_WRITES_STARTED=true
       cat "$tmp" > "$PANEL_CONFIG"
       log_info "Config migrated: probeMode='bare' (matches reference server) ✓"
     fi
@@ -388,6 +390,7 @@ migrate_config() {
       | .panelStubPage      = (.panelStubPage // "/var/www/panel-stub/index.html")
       | .exposePanel        = (if (.panelDomain // "") == "" then false else (.exposePanel // false) end)
     ' "$PANEL_CONFIG" > "$tmp2" 2>/dev/null && [[ -s "$tmp2" ]]; then
+      MAINTENANCE_WRITES_STARTED=true
       cat "$tmp2" > "$PANEL_CONFIG"
       log_info "Config migrated: external-access fields added (SSH-only default) ✓"
     fi
@@ -413,6 +416,7 @@ migrate_config() {
       | .stack.mieru  = (.stack.mieru // true)
       | .stack.hy2    = (.stack.hy2   // false)
     ' "$PANEL_CONFIG" > "$tmp3" 2>/dev/null && [[ -s "$tmp3" ]]; then
+      MAINTENANCE_WRITES_STARTED=true
       cat "$tmp3" > "$PANEL_CONFIG"
       log_info "Config migrated: Hy2 fields added (hy2Port=443/udp, stack.hy2=false — install via Settings) ✓"
     fi
@@ -426,6 +430,7 @@ migrate_config() {
   if [[ "$has_sub" != "true" ]]; then
     local tmp4; tmp4=$(mktemp)
     if jq '.subBaseUrl = (.subBaseUrl // "")' "$PANEL_CONFIG" > "$tmp4" 2>/dev/null && [[ -s "$tmp4" ]]; then
+      MAINTENANCE_WRITES_STARTED=true
       cat "$tmp4" > "$PANEL_CONFIG"
       log_info "Config migrated: subBaseUrl field added (empty — sub-links use panel domain) ✓"
     fi
@@ -466,6 +471,7 @@ sanitize_basic_auth_hash() {
     process.stderr.write(clean ? "healed" : "blanked");
   ' 2>/tmp/.ba_heal || true
   local r; r=$(cat /tmp/.ba_heal 2>/dev/null || echo ""); rm -f /tmp/.ba_heal
+  if [[ "$r" == "healed" || "$r" == "blanked" ]]; then MAINTENANCE_WRITES_STARTED=true; fi
   if [[ "$r" == "healed" ]]; then
     log_info "BUG-155: panelBasicAuthHash sanitized (extracted valid bcrypt from polluted value) ✓"
   elif [[ "$r" == "blanked" ]]; then
@@ -507,8 +513,8 @@ migrate_close_legacy_8080() {
   [[ "$changed" == "1" ]] && {
     log_info "Legacy 8080 migration applied. Panel is loopback-only; enable external"
     log_info "  access with: bash update.sh --expose panel.<your-domain>"
-    # Re-launch panel on loopback if it was bound elsewhere.
-    PANEL_HOST=127.0.0.1 PANEL_PORT=3000 pm2 restart panel-naive-mieru --update-env 2>/dev/null || true
+    # Only use the loopback override when the completed update resumes PM2.
+    export PANEL_HOST=127.0.0.1 PANEL_PORT=3000
   }
   return 0
 }
@@ -522,13 +528,20 @@ auto_backup() {
 
   mkdir -p "$BACKUP_DIR"
   bdir=$(mktemp -d "$bdir.XXXXXX") || die "Could not create a private backup directory"
-  [[ -f "$CADDY_FILE"      ]] && cp "$CADDY_FILE"       "$bdir/Caddyfile"      || true
-  [[ -f "$MITA_STATE_FILE" ]] && cp "$MITA_STATE_FILE"  "$bdir/mita-state.json" || true
-  [[ -f "$PANEL_CONFIG"    ]] && cp "$PANEL_CONFIG"     "$bdir/config.json"    || true
+  if [[ -f "$CADDY_FILE" ]]; then cp "$CADDY_FILE" "$bdir/Caddyfile" || die "Could not back up Caddyfile"; fi
+  if [[ -f "$MITA_STATE_FILE" ]]; then cp "$MITA_STATE_FILE" "$bdir/mita-state.json" || die "Could not back up Mita configuration"; fi
+  cp "$PANEL_CONFIG" "$bdir/config.json" || die "Could not back up the panel configuration"
   # Bug 99: back up the user DB too (it holds all issued keys). Use SQLite's
   # online backup when available so a live/WAL DB is copied consistently; fall
   # back to a plain cp otherwise.
-  if [[ -f "$DB_PATH" ]]; then
+  if [[ "${1:-}" == maintenance ]]; then
+    ( cd "$PANEL_DIR" && SNAPSHOT_DB="$DB_PATH" SNAPSHOT_COPY="$bdir/db.sqlite" "$SYSTEM_NODE" -e '
+      const Database = require("better-sqlite3");
+      const db = new Database(process.env.SNAPSHOT_DB, { readonly: true, fileMustExist: true });
+      db.backup(process.env.SNAPSHOT_COPY).then(() => db.close()).catch(() => { process.exitCode = 1; });
+    ' ) || die "Could not back up the user database to $bdir"
+    MAINTENANCE_BACKUP="$bdir"
+  elif [[ -f "$DB_PATH" ]]; then
     if command -v sqlite3 &>/dev/null; then
       sqlite3 "$DB_PATH" ".backup '$bdir/db.sqlite'" 2>/dev/null || cp "$DB_PATH" "$bdir/db.sqlite" 2>/dev/null || true
     else
@@ -789,7 +802,12 @@ NODE_EOF
     rm -f -- "$stage"
     die "Caddy rejected the staged configuration for $CADDY_FILE"
   fi
-  if ! chown root:caddy "$stage" || ! chmod 640 "$stage" || ! mv -fT -- "$stage" "$CADDY_FILE"; then
+  if ! chown root:caddy "$stage" || ! chmod 640 "$stage"; then
+    rm -f -- "$stage"
+    die "Could not set permissions for the staged Caddyfile"
+  fi
+  MAINTENANCE_WRITES_STARTED=true
+  if ! mv -fT -- "$stage" "$CADDY_FILE"; then
     rm -f -- "$stage"
     die "Could not install validated Caddyfile at $CADDY_FILE"
   fi
@@ -802,6 +820,7 @@ rebuild_mita_state_direct() {
   local stage
   log_step "Rebuilding Mita configuration from SQLite database"
   [[ -f "$DB_PATH" ]] || die "Mita rebuild requires the panel database: $DB_PATH"
+  arm_isp_mieru "$PANEL_DIR/server"
   stage=$(mktemp "${MITA_STATE_FILE}.XXXXXX") || die "Could not stage $MITA_STATE_FILE"
   if ! ( cd "$PANEL_DIR" && RB_DB_PATH="$DB_PATH" RB_PANEL_CONFIG="$PANEL_CONFIG" RB_MITA_STAGE="$stage" \
          "$SYSTEM_NODE" ) 2>/dev/null <<'NODE'
@@ -889,6 +908,7 @@ NODE
 # ── v1.2.3: Ensure caddy-naive.service exists ────────────────────────────────
 ensure_caddy_service() {
   if [[ ! -f /etc/systemd/system/caddy-naive.service ]]; then
+    MAINTENANCE_WRITES_STARTED=true
     log_step "Creating caddy-naive.service"
     # Bug 37: run as unprivileged caddy user
     id caddy &>/dev/null || useradd --system --no-create-home --shell /usr/sbin/nologin caddy 2>/dev/null || true
@@ -927,6 +947,7 @@ SVCCADDY
   # Remove legacy naive.service if present (migration from v1.2.x)
   if [[ -f /etc/systemd/system/naive.service ]]; then
     systemctl stop    naive 2>/dev/null || true
+    MAINTENANCE_WRITES_STARTED=true
     systemctl disable naive 2>/dev/null || true
     rm -f /etc/systemd/system/naive.service
     log_info "Legacy naive.service removed (replaced by caddy-naive.service)"
@@ -940,6 +961,7 @@ SVCCADDY
   #   missing, then daemon-reload + restart so the cgroup counters start.
   if [[ -f /etc/systemd/system/caddy-naive.service ]] \
      && ! grep -q '^IPAccounting=' /etc/systemd/system/caddy-naive.service; then
+    MAINTENANCE_WRITES_STARTED=true
     log_step "Enabling IPAccounting on caddy-naive.service (Naive traffic accounting)"
     sed -i '/^AmbientCapabilities=CAP_NET_BIND_SERVICE/a IPAccounting=yes' \
       /etc/systemd/system/caddy-naive.service 2>/dev/null \
@@ -1406,6 +1428,7 @@ install_mieru_update() {
   [[ -n "$MITA_DEB" ]] || return 0
   # Package postinst starts mita.service. Keep the already-loaded guard in
   # place during unpack and re-check effective settings before configuring.
+  arm_isp_mieru "$PANEL_DIR/server"
   dpkg --unpack "$MITA_DEB" || die "Could not unpack the Mita package"
   systemctl daemon-reload || die "Could not reload systemd after unpacking Mita"
   verify_loaded_isp_units
@@ -1575,8 +1598,7 @@ smoke_test() {
     if curl -6 -fsS --max-time 8 -o /dev/null https://www.google.com 2>/dev/null; then
       echo -e "  ${GREEN}✓${NC} IPv6 outbound OK"; (( ++pass ))
     else
-      echo -e "  ${YELLOW}⚠${NC}  IPv6 advertised but unreachable — enforcing IPv4 preference"
-      ensure_ipv4_preference
+      echo -e "  ${YELLOW}⚠${NC}  IPv6 advertised but unreachable"
     fi
   fi
 
@@ -1908,34 +1930,79 @@ restart_caddy_after_rebuild() {
     die "Caddy could not start with the validated configuration (journalctl -u caddy-naive -n 50)"
 }
 
+panel_state() {
+  pm2 jlist 2>/dev/null | "$SYSTEM_NODE" -e '
+    const entries = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+    const panel = entries.filter(entry => entry.name === "panel-naive-mieru");
+    const state = panel.some(entry => entry.pid > 0) ? "running"
+      : panel.every(entry => entry.pid === 0 && entry.pm2_env?.status === "stopped") ? "stopped"
+      : "pending";
+    process.stdout.write(state);
+  ' 2>/dev/null
+}
+
 pause_panel() {
-  # Keep profile settings stable while replacing the bridge and rebuilding.
-  if ! pm2 stop panel-naive-mieru >/dev/null 2>&1; then
-    local pids
-    pids=$(pm2 pid panel-naive-mieru 2>/dev/null) || die "Cannot confirm the panel is stopped"
-    if grep -Eq '^[[:space:]]*[1-9][0-9]*[[:space:]]*$' <<< "$pids"; then
-      die "Cannot stop the panel before applying ISP-aware configurations"
-    fi
+  local state
+  state=$(panel_state) || die "Cannot read the web panel state from PM2"
+  if [[ "$state" == running ]]; then PANEL_RESTORE_PENDING=true; fi
+  if [[ "$state" != stopped ]]; then
+    pm2 stop panel-naive-mieru || die "PM2 could not stop the web panel"
   fi
-  PANEL_PAUSED=true
+  state=$(panel_state) || die "Cannot confirm the web panel is stopped"
+  [[ "$state" == stopped ]] || die "The web panel did not reach a stopped state"
 }
 
 resume_panel() {
   pm2 restart panel-naive-mieru --update-env 2>/dev/null ||
     pm2 start "$PANEL_DIR/server/index.js" --name panel-naive-mieru --time ||
     die "Cannot restart the web panel"
-  PANEL_PAUSED=false
+  PANEL_RESTORE_PENDING=false
 }
 
 finish_maintenance() {
-  local status=$1
-  if [[ "${PANEL_PAUSED:-false}" == true ]]; then
-    log_warn "Maintenance stopped after pausing the web panel; attempting to restart it"
-    pm2 restart panel-naive-mieru --update-env 2>/dev/null ||
-      log_warn "Could not resume the web panel; see pm2 logs panel-naive-mieru"
+  local status=$1 state
+  trap - EXIT
+  if (( status != 0 )); then
+    log_error "Maintenance failed during $MAINTENANCE_STAGE (exit $status)"
+    if [[ -n "${MAINTENANCE_BACKUP:-}" ]]; then log_info "Backup kept at $MAINTENANCE_BACKUP"; fi
+    if $MAINTENANCE_WRITES_STARTED; then
+      log_warn "Installed files may be partially replaced. No automatic web panel recovery will be attempted."
+    elif $PANEL_RESTORE_PENDING; then
+      state=$(panel_state) || state=unknown
+      if [[ "$state" != running ]]; then
+        log_warn "Installed files are unchanged; resuming the previously running web panel"
+        pm2 restart panel-naive-mieru 2>/dev/null ||
+          log_warn "Could not resume the web panel; see pm2 logs panel-naive-mieru"
+      fi
+    fi
   fi
-  if [[ -n "${PANEL_SOURCE_TMP:-}" ]]; then rm -rf -- "$PANEL_SOURCE_TMP"; fi
-  return "$status"
+  if [[ -n "${PANEL_SOURCE_TMP:-}" ]]; then rm -rf -- "$PANEL_SOURCE_TMP" || log_warn "Could not remove staged downloads"; fi
+  exit "$status"
+}
+
+begin_maintenance_changes() {
+  MAINTENANCE_STAGE="stopping the web panel"
+  pause_panel
+  MAINTENANCE_STAGE="re-reading the saved ISP profiles"
+  # A profile may have changed while the panel was still serving requests.
+  verify_isp_dependencies "$@"
+  MAINTENANCE_STAGE="backing up the installation"
+  auto_backup maintenance >/dev/null
+  MAINTENANCE_STAGE="confirming the Mieru ISP filter"
+  arm_isp_mieru "$1"
+  MAINTENANCE_STAGE="installing service units and deployed files"
+}
+
+install_changed_isp_units() {
+  local i
+  for i in "${!ISP_UNIT_TARGETS[@]}"; do
+    if ! isp_unit_matches "${ISP_UNIT_TARGETS[i]}" "${ISP_UNIT_SOURCES[i]}"; then
+      # Mark before the first replacement attempt, which may fail partway.
+      MAINTENANCE_WRITES_STARTED=true
+      isp_install_unit_files
+      return
+    fi
+  done
 }
 
 restart_isp_bridges() {
@@ -1945,7 +2012,6 @@ restart_isp_bridges() {
 
 # Rebuild Caddyfile + mita config from SQLite DB; no data loss.
 do_repair() {
-  trap 'finish_maintenance "$?"' EXIT
   log_step "Repair mode — rebuilding configs from SQLite database"
 
   # BUG-155: make --repair reliable as a one-liner. With `-y` we never prompt.
@@ -1968,14 +2034,13 @@ do_repair() {
   verify_isp_dependencies "$PANEL_DIR/server" "$CADDY_BIN" mita
   $DRY_RUN && { log_dry "Would repair ISP units and rebuild both configs from $DB_PATH"; return; }
 
-  auto_backup >/dev/null
-  arm_isp_mieru "$PANEL_DIR/server"
+  begin_maintenance_changes "$PANEL_DIR/server" "$CADDY_BIN" mita
   ensure_caddy_service
-  isp_install_unit_files
+  install_changed_isp_units
   systemctl daemon-reload || die "Could not reload systemd with the repaired ISP units"
+  MAINTENANCE_STAGE="validating the loaded service units"
   verify_loaded_isp_units
-  pause_panel
-  arm_isp_mieru "$PANEL_DIR/server"
+  MAINTENANCE_STAGE="repairing service configurations"
 
   # Bug 81: migrate config (set probeMode='bare' for pre-Bug 81 installs) so the
   # rebuilt Caddyfile matches the reference server's bare probe_resistance.
@@ -1984,6 +2049,7 @@ do_repair() {
   # Step 1: ensure fake site exists
   if [[ ! -f "${FAKE_SITE_DIR}/index.html" ]]; then
     log_info "Recreating fake site..."
+    MAINTENANCE_WRITES_STARTED=true
     mkdir -p "$FAKE_SITE_DIR"
     cat > "${FAKE_SITE_DIR}/index.html" <<'FAKEHTML'
 <!DOCTYPE html>
@@ -1996,9 +2062,13 @@ FAKEHTML
   fi
 
   rebuild_caddyfile_direct
+  ensure_ipv4_preference
   restart_isp_bridges
+  MAINTENANCE_STAGE="applying Mita configuration"
   rebuild_mita_state_direct
+  MAINTENANCE_STAGE="restarting Caddy"
   restart_caddy_after_rebuild
+  MAINTENANCE_STAGE="finalizing the repaired installation"
 
   # v1.8.0 (Hy2 Sub-stage C): if Hy2 is installed, restart it too. The panel
   # rewrites /etc/hysteria/config.yaml's userpass map from the SQLite pool on its
@@ -2020,11 +2090,9 @@ FAKEHTML
   fi
   sync_config_version
 
+  MAINTENANCE_STAGE="restarting the web panel"
   resume_panel
-
-  # Bug 103: repair must also fix a missing-IPv6 black hole.
-  ensure_ipv4_preference
-
+  MAINTENANCE_STAGE="checking the repaired installation"
   smoke_test || die "Repair smoke checks failed"
   log_info "Repair complete ✓"
 }
@@ -2067,7 +2135,6 @@ maybe_prompt_external_access() {
 
 # ── Main update flow ──────────────────────────────────────────────────────────
 do_update() {
-  trap 'finish_maintenance "$?"' EXIT
   detect_arch
 
   prepare_update_source
@@ -2111,25 +2178,29 @@ do_update() {
   verify_isp_dependencies "$runtime" "$CADDY_CANDIDATE" "$MITA_CANDIDATE"
   $DRY_RUN && { log_dry "Would update the panel and its ISP units from the selected snapshot"; return; }
 
-  auto_backup >/dev/null
-  arm_isp_mieru "$runtime"
+  begin_maintenance_changes "$runtime" "$CADDY_CANDIDATE" "$MITA_CANDIDATE"
   ensure_caddy_service
-  isp_install_unit_files
+  install_changed_isp_units
+  MAINTENANCE_WRITES_STARTED=true
   update_panel
   systemctl daemon-reload || die "Could not reload systemd with the updated ISP units"
+  MAINTENANCE_STAGE="validating the loaded service units"
   verify_loaded_isp_units "$CADDY_CANDIDATE"
-  pause_panel
-  arm_isp_mieru "$PANEL_DIR/server"
+  MAINTENANCE_STAGE="updating service configurations"
 
   migrate_config
   migrate_close_legacy_8080
   maybe_prompt_external_access
   rebuild_caddyfile_direct "$CADDY_CANDIDATE"
   install_caddy_update
+  ensure_ipv4_preference
   restart_isp_bridges
+  MAINTENANCE_STAGE="updating Mita and applying its configuration"
   install_mieru_update
   rebuild_mita_state_direct
+  MAINTENANCE_STAGE="restarting Caddy"
   restart_caddy_after_rebuild
+  MAINTENANCE_STAGE="finalizing the updated installation"
 
   migrate_warp_safety
   migrate_cascade_watchdog
@@ -2159,11 +2230,9 @@ do_update() {
     log_info "Legacy /etc/naive directory removed ✓"
   fi
 
-  # Bug 103: on existing installs without a working IPv6 route, force IPv4 so
-  # mieru/mita stop black-holing AAAA traffic (google/youtube via the tunnel).
-  ensure_ipv4_preference
-
+  MAINTENANCE_STAGE="restarting the web panel"
   resume_panel
+  MAINTENANCE_STAGE="checking the updated installation"
   smoke_test || die "Update smoke checks failed"
   log_info "Update completed successfully ✓"
 }
@@ -2177,9 +2246,13 @@ main() {
     status)   check_install; load_config; do_status ;;
     expose)   check_install; load_config; do_expose ;;
     ssh-only) check_install; load_config; do_ssh_only ;;
-    repair)   check_install; load_config; do_repair ;;
     enroll-hy2) check_install; load_config; do_enroll_hy2 ;;
-    update)   check_install; load_config; do_update ;;
+    repair|update)
+      trap 'finish_maintenance "$?"' EXIT
+      check_install
+      load_config
+      if [[ "$MODE" == repair ]]; then do_repair; else do_update; fi
+      ;;
   esac
 }
 
