@@ -4,6 +4,36 @@ const http = require('node:http');
 const { readFile } = require('node:fs/promises');
 const path = require('node:path');
 const { randomUUID, randomBytes, createHash } = require('node:crypto');
+const { validate, controller, IspError } = require('../server/ispExit');
+const ispProfiles = {
+  naive: validate({ enabled: true, type: 'socks5', host: 'naive.example.test', port: 1080,
+    username: 'demo', password: 'demo-key' }),
+  mieru: validate({ enabled: false, type: 'http-connect', host: 'mieru.example.test', port: 3128,
+    username: '', password: '' })
+};
+const isp = controller({
+  read: name => ispProfiles[name],
+  write: (name, next) => { ispProfiles[name] = next; },
+  preflight() {},
+  probe(profile) {
+    if (profile.host === 'offline.example.test') throw new IspError('probeFailed');
+    return profile.type === 'socks5' ? '198.51.100.21' : '203.0.113.45';
+  },
+  status(name, profile) {
+    if (!profile.enabled) return { state: 'disabled', blocked: false };
+    if (profile.host === 'unstable.example.test') return { state: 'unavailable', blocked: true };
+    return { state: 'ready', blocked: true, ip: name === 'naive' ? '198.51.100.21' : '203.0.113.45' };
+  },
+  prepare(name, previous, next) {
+    return {
+      run() {
+        ispProfiles[name] = next;
+        if (next.host === 'rollback.example.test') throw new IspError('systemError');
+      },
+      rollback() { ispProfiles[name] = previous; }
+    };
+  }
+});
 const publicDir = path.resolve(__dirname, '../public');
 const started = Date.now();
 const demoMessage = 'DEMO: simulated in memory; no system commands or network changes.';
@@ -94,6 +124,18 @@ async function api(req, res, url) {
     return json(res, { ok: true }, 200, { 'Set-Cookie': 'vpn_preview=; Max-Age=0; HttpOnly; SameSite=Strict; Path=/' });
   }
   const b = ['POST','PUT','DELETE'].includes(method) ? await body(req) : {};
+  const ispRoute = p.match(/^\/api\/settings\/isp-exit\/(naive|mieru)(\/check)?$/);
+  if (ispRoute) {
+    const [, name, check] = ispRoute;
+    try {
+      if (check && method === 'POST') return json(res, isp.check(name, b));
+      if (!check && method === 'GET') return json(res, isp.status(name));
+      if (!check && method === 'PUT') return json(res, { pending: false, profile: isp.save(name, b) });
+    } catch (err) {
+      return json(res, { error: err instanceof IspError ? err.code : 'systemError' }, 400);
+    }
+    return json(res, { error: 'Method not allowed' }, 405);
+  }
   const key = `${method} ${p}`;
   switch (key) {
     case 'GET /api/status': return json(res, await status());

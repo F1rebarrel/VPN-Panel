@@ -63,6 +63,20 @@ test('preview: auth, static frontend, memory CRUD, demo actions, WebSocket and r
   assert.equal((await request('/api/status')).body.services.naive.active,true);
   assert.match((await request('/api/logs/panel')).body.logs,/simulated/);
   assert.equal((await request('/api/diagnostics')).body.naiveVersionOk,true);
+  const naive = (await request('/api/settings/isp-exit/naive')).body;
+  assert.equal(naive.passwordSet, true);
+  assert.equal(naive.password, undefined);
+  const egress = { enabled:true, type:'http-connect', host:'unstable.example.test', port:3128, username:'', password:'' };
+  const mieruPath = '/api/settings/isp-exit/mieru';
+  await request(mieruPath, 'PUT', egress);
+  assert.equal((await request(mieruPath)).body.state, 'unavailable');
+  assert.equal((await request(mieruPath)).body.blocked, true);
+  const rejected = await request(mieruPath, 'PUT', {...egress, host:'rollback.example.test'});
+  assert.equal(rejected.body.error, 'applyFailed');
+  assert.equal((await request(mieruPath)).body.host, egress.host);
+  await request(mieruPath, 'PUT', {...egress, enabled:false});
+  assert.equal((await request(mieruPath)).body.state, 'disabled');
+  assert.deepEqual((await request('/api/settings/isp-exit/naive')).body, naive);
   const backup=await request('/api/backup/export'); assert.equal(backup.body.demo,true);
   assert.equal((await request('/api/backup/import','POST',{backup:{format:'rixxx-panel-backup',users:[]}})).res.status,400);
   // A real HTTP upgrade validates the cookie and receives an actual WebSocket metrics frame.

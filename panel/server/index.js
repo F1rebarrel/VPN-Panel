@@ -37,6 +37,8 @@ const path           = require('path');
 const { execSync, execFileSync } = require('child_process');
 const si             = require('systeminformation');
 const crypto         = require('crypto');   // Bug 100: module-level require so generateSafePassword() has a real Node crypto (not Web-Crypto globalThis.crypto, which lacks randomInt)
+const ispExit        = require('./ispExit');
+const { createRuntime: createIspRuntime } = require('./ispRuntime');
 
 // ── Paths ─────────────────────────────────────────────────────────────────────
 const PANEL_CONFIG    = '/etc/rixxx-panel/config.json';
@@ -499,7 +501,7 @@ function normalizeUpstream(raw) {
   return s;
 }
 
-function buildCaddyfile(config, users) {
+function buildCaddyfile(config, users, isp = ispExit.readProfile('naive')) {
   // Filter to naive-protocol users only
   // Bug 44: skip users without a plaintext password — caddy-forwardproxy-naive
   //         hashes the password internally; we cannot feed it a bcrypt hash.
@@ -543,6 +545,7 @@ function buildCaddyfile(config, users) {
       probeMode,
       logFile:     LOG_CADDY,
       // Bug 92: normalize (strip "naive+" etc.) before it reaches the template.
+      ispNaiveToken: isp.enabled ? isp.localToken : '',
       upstream:    (config.cascadeEnabled && config.cascadeNaiveUpstream) ? normalizeUpstream(config.cascadeNaiveUpstream) : '',
       // v1.4.0: panel external-access subdomain block (TLS + basic_auth + webBasePath).
       exposePanel:        !!config.exposePanel,
@@ -924,6 +927,14 @@ function buildTrafficPattern(pat, _cfg) {
   }
 }
 
+function legacyMitaEgress() {
+  if (!cfg.cascadeEnabled || cfg.cascadeMieru?.host || !cfg.cascadeMieruEgress?.proxies?.length) return {};
+  return {
+    proxies: cfg.cascadeMieruEgress.proxies,
+    rules: cfg.cascadeMieruEgress.rules || [{ ipRanges: ['*'], domainNames: ['*'], action: 'DIRECT' }]
+  };
+}
+
 function buildMitaStateFile() {
   const allUsers = getAllUsers();
   const mieruUsers = allUsers.filter(u => {
@@ -975,15 +986,9 @@ function buildMitaStateFile() {
   // therefore intentionally do NOT inject `mieruCfg.egress` here.
   // Legacy Variant A native egress is only applied if an operator explicitly
   // sets cascadeMieruEgress.proxies AND no Variant B host is configured.
-  if (cfg.cascadeEnabled
-      && (!cfg.cascadeMieru || !cfg.cascadeMieru.host)
-      && cfg.cascadeMieruEgress && Array.isArray(cfg.cascadeMieruEgress.proxies)
-      && cfg.cascadeMieruEgress.proxies.length > 0) {
-    mieruCfg.egress = {
-      proxies: cfg.cascadeMieruEgress.proxies,
-      rules: cfg.cascadeMieruEgress.rules || [{ ipRanges: ['*'], domainNames: ['*'], action: 'DIRECT' }]
-    };
-  }
+  const isp = ispExit.readProfile('mieru');
+  const egress = isp.enabled ? ispExit.mieruEgress(isp) : legacyMitaEgress();
+  if (Object.keys(egress).length) mieruCfg.egress = egress;
 
   fs.mkdirSync(path.dirname(resolvedMitaFile), { recursive: true });
   const tmp = resolvedMitaFile + '.new';
@@ -1797,7 +1802,7 @@ app.get('/api/me', requireAuth, (req, res) => {
 app.get('/api/config', requireAuth, (req, res) => {
   // v1.4.0: never leak the panel basic-auth bcrypt hash to the browser — expose
   // a boolean "set" flag instead so the UI can show whether a password exists.
-  const { adminPassHash, panelBasicAuthHash, ...safe } = cfg;
+  const { adminPassHash, panelBasicAuthHash, ispExit: _legacyIsp, ...safe } = cfg;
   safe.panelBasicAuthSet = !!panelBasicAuthHash;
   // Bug 143 (recurring): the UI also reads `version` from here (loadConfig +
   // settings render). The in-memory cfg.version can lag behind after an update
@@ -1975,9 +1980,49 @@ app.post('/api/config', requireAuth, (req, res) => {
       console.warn('[CONFIG] Caddy reload after config change failed:', e && e.message);
     }
   }
-  const { adminPassHash, ...safe } = cfg;
+  const { adminPassHash, ispExit: _legacyIsp, ...safe } = cfg;
   res.json({ ok: true, cfg: safe });
 });
+
+// Dedicated APIs never serialize ISP credentials or subprocess output.
+const isp = ispExit.controller(createIspRuntime({
+  renderCaddy: profile => buildCaddyfile(cfg, getAllUsers(), profile),
+  writeCaddy: writeCaddyfileAtomic,
+  caddyFile: resolvedCaddyFile,
+  caddyBin: resolvedCaddyBin,
+  legacyMitaEgress
+}));
+const ispJobs = new Map();
+const ispRoute = '/api/settings/isp-exit/:profile';
+const ispError = err => err instanceof ispExit.IspError ? err.code : 'systemError';
+const ispReply = action => (req, res) => {
+  try {
+    const name = ispExit.profileName(req.params.profile);
+    res.set('Cache-Control', 'no-store');
+    const result = action(name, req, res);
+    if (result) res.json(result);
+  } catch (err) { res.status(400).json({ error: ispError(err) }); }
+};
+
+app.get(ispRoute, requireAuth, ispReply(name => isp.status(name)));
+app.post(ispRoute + '/check', requireAuth, ispReply((name, req) => isp.check(name, req.body)));
+app.get(ispRoute + '/result/:id', requireAuth, ispReply((name, req) => {
+  const job = ispJobs.get(name);
+  if (!job || job.id !== req.params.id) throw new ispExit.IspError('unknownJob');
+  return job;
+}));
+app.put(ispRoute, requireAuth, ispReply((name, req, res) => {
+  if (ispJobs.get(name)?.pending) throw new ispExit.IspError('busy');
+  const job = { id: crypto.randomUUID(), pending: true };
+  ispJobs.set(name, job);
+  // Flush 202 before a Naive route change can drain the Caddy connection.
+  res.status(202).json(job);
+  setTimeout(() => {
+    try { job.profile = isp.save(name, req.body); }
+    catch (err) { job.error = ispError(err); }
+    finally { job.pending = false; }
+  }, 250);
+}));
 
 app.post('/api/config/password', requireAuth, (req, res) => {
   const { current, newPass } = req.body;
@@ -2080,6 +2125,8 @@ app.post('/api/backup/import', requireAuth, (req, res) => {
     // the live values so we don't point the restored server at the wrong host.
     const NETWORK_KEYS = ['domain', 'serverIp', 'naivePort', 'mieruPortStart', 'mieruPortEnd'];
     const incoming = { ...backup.config };
+    // Old single-profile backups never configure the independent ISP services.
+    delete incoming.ispExit;
 
     if (domainMode === 'current') {
       for (const k of NETWORK_KEYS) {
@@ -5367,7 +5414,11 @@ app.get('/api/diagnostics', requireAuth, async (_req, res) => {
       return (content.match(/^\s*basic_auth\s+\S+\s+\S+/gm) || []).length;
     })(),
     mitaStatus:   exec_('mita status 2>/dev/null'),
-    mitaConfig:   exec_('mita describe config 2>/dev/null'),
+    mitaConfig:   (() => {
+      const output = exec_('mita describe config 2>/dev/null');
+      const token = ispExit.readProfile('mieru').localToken;
+      return token ? output.replaceAll(token, '[ISP bridge credential]') : output;
+    })(),
     timeSynced:   exec_('timedatectl status 2>/dev/null').includes('synchronized: yes'),
     mitaStateFile: resolvedMitaFile,
     probeSecretSet: !!(cfg.probeSecret),
